@@ -13,7 +13,8 @@ from tabascal.schema import EmptyComponentConfig, StrictConfigModel, format_vali
 
 
 #: State keys Model supplies itself, whatever the component list holds: the
-#: two visibility accumulators the components add into, zeroed at assembly, and
+#: two visibility accumulators the components add into, zeroed at the start of
+#: every forward pass (see Model.build_forward), and
 #: the RMSE diagnostics. Every other state key comes from a component.
 BASE_STATE_KEYS = ("vis_ast", "vis_rfi", "rmse_ast", "rmse_rfi", "rmse_gains")
 
