@@ -5,6 +5,7 @@ import logging
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from importlib.resources import files as _res_files
 from pathlib import Path
@@ -1050,6 +1051,11 @@ def test_pipeline_sharded_per_sat(
     _assert_per_sat_results(out_dir)
 
 
+#: Wall-clock limit for both ranks of a two-process run together. A run takes
+#: under ten seconds; the margin is for slow or loaded machines.
+_TWO_PROCESS_TIMEOUT_S = 120
+
+
 def _run_two_processes(cmd: list[str], work_dir: Path) -> list[tuple[str, str]]:
     """Run ``cmd`` as two coordinated jax.distributed ranks; return their output.
 
@@ -1081,18 +1087,61 @@ def _run_two_processes(cmd: list[str], work_dir: Path) -> list[tuple[str, str]]:
         "JAX_PLATFORMS": "cpu",
     })
 
-    procs = [
-        subprocess.Popen(
-            cmd,
-            env={**base_env, "RANK": str(rank)},
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            cwd=work_dir,
-        )
+    # Output goes to files, not pipes: waiting on one rank while the other's pipe
+    # goes unread would let that rank block on a full pipe, stalling both in the
+    # next collective -- indistinguishable from a real hang. Files also survive
+    # the kill below, so a timed-out run still shows how far each rank got.
+    log_paths = [
+        (work_dir / f"rank{rank}.stdout", work_dir / f"rank{rank}.stderr")
         for rank in (0, 1)
     ]
-    outs = [p.communicate(timeout=600) for p in procs]
+    procs = []
+    try:
+        for rank, (out_path, err_path) in enumerate(log_paths):
+            with open(out_path, "w") as out_f, open(err_path, "w") as err_f:
+                procs.append(
+                    subprocess.Popen(
+                        cmd,
+                        env={**base_env, "RANK": str(rank)},
+                        stdout=out_f,
+                        stderr=err_f,
+                        text=True,
+                        cwd=work_dir,
+                    )
+                )
+
+        deadline = time.monotonic() + _TWO_PROCESS_TIMEOUT_S
+        try:
+            for p in procs:
+                p.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        else:
+            timed_out = False
+    finally:
+        # Never leave ranks behind: one stuck in a collective waits forever and
+        # would outlive the test session.
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
+    outs = [(out_path.read_text(), err_path.read_text()) for out_path, err_path in log_paths]
+
+    if timed_out:
+        report = "\n".join(
+            f"--- rank {rank} stdout (tail):\n{out[-2000:]}\n"
+            f"--- rank {rank} stderr (tail):\n{err[-2000:]}"
+            for rank, (out, err) in enumerate(outs)
+        )
+        pytest.fail(
+            f"the two ranks did not finish within {_TWO_PROCESS_TIMEOUT_S}s (a run "
+            "normally takes seconds) and were killed. Most likely the ranks never "
+            "connected to each other: gloo binds to the address this machine's "
+            "hostname resolves to and waits without a timeout for its peers, so a "
+            "network change (VPN up or down, switching networks) mid-run hangs "
+            f"it. Check the network and rerun.\n{report}"
+        )
 
     for rank, (p, (out, err)) in enumerate(zip(procs, outs)):
         assert p.returncode == 0, f"rank {rank} failed:\nstdout:\n{out}\nstderr:\n{err}"
