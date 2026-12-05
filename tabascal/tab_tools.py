@@ -61,6 +61,15 @@ from numpyro.infer import log_likelihood
 from numpyro.infer.util import log_density
 
 
+def _n_vis(obs_data) -> float:
+    """The number of visibilities, as a float.
+
+    A Python int enters a jitted computation as an int32 under single
+    precision, which a count above 2**31 - 1 overflows.
+    """
+    return float(obs_data.size)
+
+
 @partial(jax.jit, static_argnums=(0, 1))
 def _map_step(model, optimizer, params, opt_state, state, constants, obs_data):
     """Single MAP optimization step.
@@ -70,7 +79,7 @@ def _map_step(model, optimizer, params, opt_state, state, constants, obs_data):
     """
     def neg_log_post(params):
         lp, _ = log_density(model, (obs_data,), {"state": state, "constants": constants}, params)
-        return -lp / obs_data.size
+        return -lp / _n_vis(obs_data)
 
     loss, grads = jax.value_and_grad(neg_log_post)(params)
     updates, new_opt_state = optimizer.update(grads, opt_state, params)
@@ -100,7 +109,7 @@ def _map_step_metrics(
         lp, model_trace = log_density(
             model, (obs_data,), {"state": state, "constants": constants}, params
         )
-        return -lp / obs_data.size, metrics_fn(model_trace, metrics_data)
+        return -lp / _n_vis(obs_data), metrics_fn(model_trace, metrics_data)
 
     (loss, metrics), grads = jax.value_and_grad(neg_log_post, has_aux=True)(params)
     updates, new_opt_state = optimizer.update(grads, opt_state, params)
@@ -128,7 +137,7 @@ def nlog_post(prob_model, params, obs_data, state=None, constants=None):
             model_kwargs={"state": state, "constants": constants},
             params=params,
         )[0]
-        / obs_data.size
+        / _n_vis(obs_data)
         / 2
     )
 
@@ -152,7 +161,7 @@ def nlog_like_and_post(prob_model, params, obs_data, state=None, constants=None)
     # log_l and log_p are unchanged.
     obs = model_trace["obs"]
     nlog_l = -obs["fn"].log_prob(obs["value"]).mean()
-    return nlog_l, -log_joint / obs_data.size / 2
+    return nlog_l, -log_joint / _n_vis(obs_data) / 2
 
 
 def reduced_chi2(pred: Array, true: Array, noise: Array, flags: Array):
