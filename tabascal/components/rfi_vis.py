@@ -1,3 +1,4 @@
+from inspect import signature
 from math import isfinite
 
 import jax.numpy as jnp
@@ -427,9 +428,9 @@ class AnalyticVis(Component):
 
     The kernel differentiates the signal, the phase and the delay; the interval
     and the tables are constants. With ``FixedOrbit`` the phase and the delay
-    are constants too, and the signal-only kernels run. Under an elevation mask each source
-    is integrated alone, over the whole axis, and its visibility masked per
-    cell. See ``docs/analytic_rfi_vis.md``.
+    are constants too, and the signal-only kernels run. In single precision,
+    mask-aware kernels integrate the visible sources in one call per shard.
+    All frequency channels are active. See ``docs/analytic_rfi_vis.md``.
     """
 
     # Accumulates into vis_rfi, which Model zeroes before the components run.
@@ -539,6 +540,8 @@ class AnalyticVis(Component):
         prefix = self.prefix
         op, options, n_bl = self._op, self.options, self.n_bl
         masked = self.rfi_mask is not None
+        # Older supported ri-kernels releases accept neither mask keyword.
+        native_masks = {"time_mask", "freq_mask"} <= signature(op.eval).parameters.keys()
 
         def forward(params, state, constants):
             real = [
@@ -554,13 +557,17 @@ class AnalyticVis(Component):
             def local_vis(rfi_A, rfi_phase, rfi_delay, *mask):
                 dtype = rfi_phase.dtype
                 w_freq, g_time, dnu_mhz, int_time, freq_mhz = (x.astype(dtype) for x in real)
-                vis = lambda A, phase, delay: op.eval(
+                vis = lambda A, phase, delay, **masks: op.eval(
                     jnp.swapaxes(A, 0, 1),
                     jnp.swapaxes(phase, 0, 1),
                     jnp.swapaxes(delay, 0, 1).astype(dtype),
                     w_freq, start_freq, g_time, start_time, dnu_mhz, int_time, freq_mhz,
-                    **options,
+                    **options, **masks,
                 )
+                if native_masks and dtype == jnp.float32:
+                    time_mask = mask[0] if mask else jnp.ones((rfi_A.shape[0], rfi_A.shape[-1]), bool)
+                    return vis(rfi_A, rfi_phase, rfi_delay, time_mask=time_mask,
+                               freq_mask=jnp.ones((w_freq.shape[0],), bool))
                 if not mask:
                     return vis(rfi_A, rfi_phase, rfi_delay)
 

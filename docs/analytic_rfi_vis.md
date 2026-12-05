@@ -59,9 +59,11 @@ elevation mask is not applied to it, so the prediction-state `rfi_A` is unmasked
 each source's visibility is masked per cell after interpolation, and a visible
 cell's stencil reads its hidden neighbours' signal, which is continuous across
 the horizon. A satellite that sets mid-cell is still all or nothing per cell.
-Under a mask each source is its own kernel call, and ri-kernels 0.2.2 runs a
-single source's CPU transpose on one thread, so a masked gradient is several
-times slower there than an unmasked one.
+In single precision with mask-aware ri-kernels, `AnalyticVis` passes the
+configured elevation mask directly to one operator call per source shard.
+When the elevation cut is disabled, every time cell is active. All frequency
+channels are enabled. Double precision and older ri-kernels releases apply
+the elevation mask to each source's integrated visibility before summing.
 
 **Integral.** The time integral of the product is closed form; the frequency
 average is the same `n_int_freq`-point rule as the fine grid. The signal, the
