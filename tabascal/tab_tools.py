@@ -719,12 +719,20 @@ def run_custom_svi(
     return SVIRunResult(params_out, jnp.array(losses))
 
 
-@partial(jax.jit, static_argnums=(0, 1))
-def _predict(prob_model, n_rfi, key, params, obs_data, state, constants, vis_obs, noise, flags):
-    """One-sample ``Predictive`` at ``params`` and its reduced chi^2, as one executable.
+@partial(jax.jit, static_argnums=(0, 1, 2))
+def _predict_sites(
+    prob_model, n_rfi, only, key, params, obs_data, state, constants, vis_obs, noise, flags
+):
+    """Part of a one-sample ``Predictive`` at ``params``, as one executable.
+
+    ``only`` names the one visibility to return, or is ``None`` for every site
+    that is not a visibility. The model's visibilities are each the size of
+    the data, and an executable that returns the three of them holds the three
+    at once; returning one lets XLA free the others inside the call. With
+    ``only="vis_obs"`` the reduced chi^2 is returned beside it, else ``None``.
 
     Placed as the downstream writers expect: per-RFI sites split over the mesh,
-    the visibilities over their (padded) baselines in a single process, for
+    the visibility over its (padded) baselines in a single process, for
     :func:`prediction_to_host`, everything else replicated (see
     :func:`constrain_prediction`). The likelihood's ``obs``
     site is left out: nothing reads it, and it is visibility-sized -- the data
@@ -739,10 +747,41 @@ def _predict(prob_model, n_rfi, key, params, obs_data, state, constants, vis_obs
         batch_ndims=1,
     )(key, obs_data=obs_data, state=state, constants=constants)
     pred.pop("obs", None)
-    return (
-        constrain_prediction(pred, n_rfi, baseline_keys=VIS_STATE_KEYS),
-        reduced_chi2(pred["vis_obs"][0], vis_obs, noise, flags),
+    if only is None:
+        part = {k: v for k, v in pred.items() if k not in VIS_STATE_KEYS}
+    else:
+        part = {only: pred[only]} if only in pred else {}
+    rchi2 = (
+        reduced_chi2(pred["vis_obs"][0], vis_obs, noise, flags) if only == "vis_obs" else None
     )
+    return constrain_prediction(part, n_rfi, baseline_keys=VIS_STATE_KEYS), rchi2
+
+
+def _predict(prob_model, n_rfi, key, params, obs_data, state, constants, vis_obs, noise, flags):
+    """One-sample ``Predictive`` at ``params`` and its reduced chi^2, visibilities on the host.
+
+    One call for the sites that are not visibilities, then one per visibility,
+    each moved to the host before the next is computed, so the device holds one
+    model visibility at a time beside the data. Every call evaluates the same
+    model at the same ``key`` and ``params``, so the parts are those of a single
+    call; the cost is the forward model once per call.
+    """
+    args = (key, params, obs_data, state, constants, vis_obs, noise, flags)
+    pred, _ = _predict_sites(prob_model, n_rfi, None, *args)
+    pred = dict(pred)
+    rchi2 = None
+    n_bl = vis_obs.shape[0]
+    for name in VIS_STATE_KEYS:
+        part, part_rchi2 = _predict_sites(prob_model, n_rfi, name, *args)
+        part = prediction_to_host(part, VIS_STATE_KEYS, n_bl)
+        for site, leaf in part.items():
+            # Across processes a visibility is replicated and stays where it is,
+            # as before; there the three are still held together.
+            pred[site] = np.asarray(leaf) if jax.process_count() == 1 else leaf
+        del part
+        if name == "vis_obs":
+            rchi2 = part_rchi2
+    return pred, rchi2
 
 
 @measure_runtime
@@ -754,7 +793,6 @@ def init_predict(
         prob_model, getattr(tab_config, "n_rfi", 0), subkey, init_params, None, state, constants,
         tab_config.vis_obs, tab_config.noise, tab_config.flags,
     )
-    init_pred = prediction_to_host(init_pred, VIS_STATE_KEYS, tab_config.vis_obs.shape[0])
     print()
     print(f"Reduced Chi^2 @ init params : {rchi2}")
 
@@ -816,7 +854,6 @@ def run_opt(
         prob_model, getattr(tab_config, "n_rfi", 0), subkeys[1], raw_params, tab_config.vis_obs,
         state, constants, tab_config.vis_obs, tab_config.noise, tab_config.flags,
     )
-    vi_pred = prediction_to_host(vi_pred, VIS_STATE_KEYS, tab_config.vis_obs.shape[0])
 
     write_results_xds(vi_pred, tab_config, map_path)
 
