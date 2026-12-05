@@ -320,7 +320,27 @@ class TestAnalyticVis:
         for got, expected in zip(pullback(cot), dense_pullback(cot)):
             assert rel_err(got, expected) < tol
 
-    def test_each_source_is_masked_after_interpolation(self):
+    @pytest.mark.parametrize("cut", [False, True])
+    def test_fp32_passes_elevation_and_full_band_to_one_call(self, monkeypatch, cut):
+        cfg, state = op_case()
+        elevation = np.array([[True, True, False, True, False], [False, True, True, False, True]])
+        cfg.rfi_mask = elevation if cut else None
+        calls = []
+
+        def evaluate(op, amp, phase, delay, *tables, time_mask, freq_mask, **options):
+            calls.append((amp.shape[1], time_mask, freq_mask))
+            return jnp.zeros((cfg.n_bl, cfg.n_freq, cfg.n_time), amp.dtype)
+
+        monkeypatch.setattr(RFIAnalyticVisOp, "eval", evaluate)
+        analytic_call(cfg, state)(state["rfi_A"].astype(jnp.complex64),
+                                  state["rfi_phase"].astype(jnp.float32))
+        [(sources, time_mask, freq_mask)] = calls
+        assert sources == 2
+        assert time_mask.dtype == freq_mask.dtype == jnp.bool_
+        np.testing.assert_array_equal(time_mask, elevation if cut else np.ones_like(elevation))
+        np.testing.assert_array_equal(freq_mask, np.ones(cfg.n_freq, bool))
+
+    def test_each_source_is_masked_after_interpolation(self, working_precision):
         """Source 0 in view in two windows, one a single cell; source 1 throughout. A
         visible edge cell's centred stencil reads its masked neighbour's signal."""
         cfg, state = op_case(n_int_freq=1)

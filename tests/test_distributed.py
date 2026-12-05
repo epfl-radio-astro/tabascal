@@ -259,18 +259,23 @@ _MULTI_DEVICE_SCRIPT = textwrap.dedent(
         vis = forward({}, state, tree)["vis_rfi"]
         return jnp.sum(vis.real * np.arange(24.0).reshape(3, 2, 4) + vis.imag)
 
-    sharded = dist.shard_pytree(tree, n_rfi)
-    for key in ("rfi_A", "rfi_phase", "rfi_delay_poly_us", f"{comp.prefix}/rfi_mask"):
-        assert sharded[key].sharding.spec == P("rfi"), key
-    grad = jax.jit(jax.value_and_grad(loss))
-    jvp = lambda a, t, tree: jax.jvp(lambda a: loss(a, tree), (a,), (t,))
-    jaxpr = str(jax.make_jaxpr(jvp)(sharded["rfi_A"], sharded["rfi_A"], sharded))
-    assert "rfi_analytic_jvp_op" in jaxpr and "rfi_analytic_full_jvp_op" not in jaxpr
-    got = grad(sharded["rfi_A"], sharded)
-    dist.sharding_enabled = lambda: False
-    expect = jax.value_and_grad(loss)(tree["rfi_A"], tree)
-    np.testing.assert_allclose(got[0], expect[0], rtol=1e-10)
-    np.testing.assert_allclose(np.asarray(got[1]), expect[1], rtol=1e-10, atol=1e-12)
+    from unittest.mock import patch
+    for amp_dtype, real_dtype, tol in [(np.complex64, np.float32, 1e-5),
+                                       (np.complex128, np.float64, 1e-10)]:
+        inputs = {**tree, "rfi_A": tree["rfi_A"].astype(amp_dtype),
+                  "rfi_phase": tree["rfi_phase"].astype(real_dtype)}
+        sharded = dist.shard_pytree(inputs, n_rfi)
+        for key in ("rfi_A", "rfi_phase", "rfi_delay_poly_us", f"{comp.prefix}/rfi_mask"):
+            assert sharded[key].sharding.spec == P("rfi"), key
+        grad = jax.jit(jax.value_and_grad(loss))
+        jvp = lambda a, t, tree: jax.jvp(lambda a: loss(a, tree), (a,), (t,))
+        jaxpr = str(jax.make_jaxpr(jvp)(sharded["rfi_A"], sharded["rfi_A"], sharded))
+        assert "rfi_analytic_jvp_op" in jaxpr and "rfi_analytic_full_jvp_op" not in jaxpr
+        got = grad(sharded["rfi_A"], sharded)
+        with patch.object(dist, "sharding_enabled", return_value=False):
+            expect = jax.value_and_grad(loss)(inputs["rfi_A"], inputs)
+        np.testing.assert_allclose(got[0], expect[0], rtol=tol)
+        np.testing.assert_allclose(np.asarray(got[1]), expect[1], rtol=tol, atol=tol * 0.01)
 
     print("MULTI_DEVICE_OK")
     """
