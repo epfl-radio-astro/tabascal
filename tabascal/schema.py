@@ -1161,7 +1161,7 @@ class OptConfig(StrictConfigModel):
         default=None,
         description=(
             "Seeded perturbation added to the initial parameters: a scalar in prior "
-            "widths or a per-block mapping of absolute/relative scales."
+            "widths or a per-block mapping of absolute/relative/proportional scales."
         ),
     )
     trace_path: OptionalPathStr = Field(
@@ -1183,10 +1183,10 @@ class OptConfig(StrictConfigModel):
         out: dict[str, Any] = {}
         for block, spec in value.items():
             if isinstance(spec, dict):
-                if len(spec) != 1 or next(iter(spec)) not in ("absolute", "relative"):
+                if len(spec) != 1 or next(iter(spec)) not in ("absolute", "relative", "proportional"):
                     raise ValueError(
                         f"opt.init_jitter.{block} must be a number or one of "
-                        f"{{relative: r}} / {{absolute: a}}, not {spec!r}."
+                        f"{{relative: r}} / {{proportional: p}} / {{absolute: a}}, not {spec!r}."
                     )
                 ((kind, scale),) = spec.items()
                 out[str(block)] = {kind: _check_non_negative_float(scale)}

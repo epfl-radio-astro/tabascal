@@ -367,3 +367,45 @@ def test_the_runner_jitters_once_before_sharding_and_shares_the_start(tmp_path, 
     assert initial.keys() == optimized.keys()
     for name in initial:
         np.testing.assert_array_equal(initial[name], optimized[name])
+
+
+# ---------------------------------------------------------------------------
+# A proportional scale: each value moves by a fraction of itself
+# ---------------------------------------------------------------------------
+
+def test_a_proportional_scale_moves_each_value_by_a_fraction_of_itself(exact_rtol):
+    init = start()
+    out = jitter_init(init, {"rfi": {"proportional": 0.1}}, 3)
+    for name in ("rfi_k_r_base", "rfi_k_i_base"):
+        x = np.asarray(init[name])
+        expected = x * (1 + 0.1 * np.asarray(draw(3, name, init[name])))
+        np.testing.assert_allclose(np.asarray(out[name]), expected, rtol=exact_rtol)
+    assert out["ast_k_r_base"] is init["ast_k_r_base"]
+
+
+def test_a_proportional_scale_leaves_a_zero_entry_at_zero_and_small_entries_small():
+    init = start()
+    x = np.asarray(init["rfi_k_r_base"]).copy()
+    x[0] = 0.0
+    x[1] *= 1e-6
+    init["rfi_k_r_base"] = jax.numpy.asarray(x)
+    out = np.asarray(jitter_init(init, {"rfi_k_r_base": {"proportional": 0.3}}, 1)["rfi_k_r_base"])
+    assert np.all(out[0] == 0)
+    assert np.max(np.abs(out[1])) < 1e-4
+
+
+def test_a_proportional_jitter_on_a_block_that_starts_at_zero_is_refused():
+    with pytest.raises(ValueError, match="ast_k_r_base starts at zero"):
+        jitter_init(start(), {"ast": {"proportional": 0.1}}, 1)
+
+
+def test_the_line_names_a_proportional_jitter():
+    assert describe_init_jitter({"rfi": {"proportional": 0.1}}) == "start jittered (rfi proportional 0.1)"
+
+
+def test_the_config_schema_accepts_a_proportional_scale_and_refuses_an_unknown_kind():
+    from tabascal.schema import OptConfig
+
+    assert OptConfig(init_jitter={"rfi": {"proportional": 0.1}}).init_jitter == {"rfi": {"proportional": 0.1}}
+    with pytest.raises(ValueError, match="proportional"):
+        OptConfig(init_jitter={"rfi": {"fractional": 0.1}})

@@ -8,7 +8,9 @@ jitter adds a draw to the start, so an ensemble over ``seed`` can.
 Every fitted parameter is a standard-normal latent (``tabascal.dist``), so an
 absolute scale is in units of the prior width. A relative scale is a fraction
 of the rms of the block's own start value instead, for starts such as the
-matched filter's that sit far from the prior mean.
+matched filter's that sit far from the prior mean. A proportional scale moves
+each value by a fraction of that value itself, so small entries of a block
+move by little and the block keeps its shape.
 
 Off by default. With ``init_jitter`` null or absent no key is drawn and the
 start is the very arrays the components built.
@@ -29,8 +31,8 @@ from tabascal.seeds import component_key
 #: The tag the jitter folds into ``seed`` (tabascal.seeds).
 SEED_TAG = "init_jitter"
 
-#: The two ways a block's scale can be given.
-KINDS = ("absolute", "relative")
+#: The ways a block's scale can be given.
+KINDS = ("absolute", "relative", "proportional")
 
 
 def _check_scale(scale, where: str) -> float:
@@ -46,8 +48,8 @@ def validate_init_jitter(spec) -> Optional[Dict[str, tuple]]:
     """``opt.init_jitter`` as ``{block: (kind, scale)}``, or None when it is off.
 
     The config takes either one number, an absolute scale for every block, or
-    a mapping from a block to a number (absolute) or to ``{relative: r}`` or
-    ``{absolute: a}``. A block is a parameter name, or a prefix of one up to an
+    a mapping from a block to a number (absolute) or to ``{relative: r}``,
+    ``{proportional: p}`` or ``{absolute: a}``. A block is a parameter name, or a prefix of one up to an
     underscore, so ``ast`` covers ``ast_k_r_base`` and ``ast_k_i_base``.
     Blocks the mapping leaves out are not jittered.
     """
@@ -62,7 +64,7 @@ def validate_init_jitter(spec) -> Optional[Dict[str, tuple]]:
             if len(value) != 1 or next(iter(value)) not in KINDS:
                 raise ValueError(
                     f"opt.init_jitter.{block} must be a number or one of "
-                    f"{{relative: r}} / {{absolute: a}}, not {value!r}."
+                    f"{{relative: r}} / {{proportional: p}} / {{absolute: a}}, not {value!r}."
                 )
             ((kind, scale),) = value.items()
         else:
@@ -105,6 +107,12 @@ def _perturb(x, key, sigma):
     return x + sigma * random.normal(key, x.shape, x.dtype)
 
 
+@jax.jit
+def _perturb_each(x, key, scale):
+    # Each value moves by a fraction of itself: x * (1 + scale * draw).
+    return x * (1 + scale * random.normal(key, x.shape, x.dtype))
+
+
 def jitter_init(
     params: Dict, spec, seed: int, n_rfi: Optional[int] = None,
     n_rfi_real: Optional[int] = None,
@@ -135,6 +143,16 @@ def jitter_init(
         )
         real = x[:n_rfi_real] if padded else x
         sigma = scale
+        key = random.fold_in(base, zlib.crc32(name.encode()))
+        if kind == "proportional":
+            if not bool(jnp.any(real != 0)):
+                raise ValueError(
+                    f"opt.init_jitter: {name} starts at zero, so a proportional "
+                    "jitter on it is zero. Give it an absolute scale, in prior widths."
+                )
+            moved = _perturb_each(real, key, scale)
+            out[name] = jnp.concatenate([moved, x[n_rfi_real:]]) if padded else moved
+            continue
         if kind == "relative":
             # Scaled by the largest entry, so that squaring a start near the
             # dtype's range neither underflows to zero nor overflows to inf.
@@ -152,7 +170,7 @@ def jitter_init(
             normalized = jnp.ldexp(mantissa, exponent - peak_exponent) / peak_mantissa
             rms = float(peak) * float(jnp.sqrt(jnp.mean(normalized ** 2)))
             sigma = scale * rms
-        moved = _perturb(real, random.fold_in(base, zlib.crc32(name.encode())), sigma)
+        moved = _perturb(real, key, sigma)
         out[name] = jnp.concatenate([moved, x[n_rfi_real:]]) if padded else moved
     return out
 
