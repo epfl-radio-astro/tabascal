@@ -56,6 +56,19 @@ frame the ``TAB_*`` columns are written in) are the *same* estimator; what is no
 allowed is calibrating and then weighting uniformly. There is no noise-vs-gain
 power law anywhere here: the noise is whatever the MS says it is.
 
+**Putting the gain in the template.** :func:`antenna_factors` measures one
+complex factor per (source, antenna) from the de-rotated data, by a rank-1
+least-squares fit of ``c_p conj(c_q)`` to each baseline's weighted mean, refined
+jointly with a non-negative light-curve profile so that baseline-dependent flags
+do not bias it, and ``matched_filter_light_curves(..., antenna_factors=c)``
+filters with the template ``c_p conj(c_q) T_bl``. The denominator is then
+``sum_bl w |c_p|^2 |c_q|^2``, per source. ``init: matched-filter-antenna`` seeds
+the RFI amplitude with ``c_p sqrt(|S_hat|)``, so on an uncalibrated observation
+the coherent sum is not lost and each antenna starts at its own phase. Only the
+products on measured baselines are identifiable, and because the template is
+fitted on the data it filters, ``1 / sqrt(denominator)`` is then a noise scale
+and no ``z`` is reported.
+
 Three entry points are provided:
 
 * :func:`light_curves_from_config` -- the in-process path. Reuses the arrays a
@@ -119,6 +132,7 @@ can be added by constructing ``rfi_xyz`` from those and feeding
 
 import calendar
 import os
+import warnings
 from datetime import datetime
 from typing import Optional, Tuple
 
@@ -1537,6 +1551,59 @@ def _time_chunk(n_bl: int, n_freq: int, max_mem_gb: float) -> int:
     return max(1, int(max_mem_gb * 1e9 / per_t))
 
 
+def _weighted_blocks(vis, weights, keep_bl, flags, max_mem_gb: float):
+    """Yield ``(t0, t1, w, v)`` time blocks: the weights and the zeroed data.
+
+    The time-chunk loop the filter and :func:`antenna_factors` share. ``w`` is
+    ``(n_bl, n_freq, t1 - t0)`` with flagged samples and dropped baselines at
+    zero, ``v`` the visibilities with every zero-weight sample zeroed.
+    """
+    n_bl, n_freq, n_time = vis.shape
+    chunk = _time_chunk(n_bl, n_freq, max_mem_gb)
+
+    for t0 in range(0, n_time, chunk):
+        t1 = min(t0 + chunk, n_time)
+        block = slice(t0, t1)
+
+        # The weights only carry a time axis where the MS's noise column varies
+        # over the observation; otherwise the same values serve every block.
+        w = np.where(
+            keep_bl, weights[:, :, block] if weights.shape[2] > 1 else weights, 0.0
+        )
+        if flags is not None:
+            w = np.where(flags[:, :, block], 0.0, w)
+        w = np.broadcast_to(w, (n_bl, n_freq, t1 - t0))
+
+        # Zeroed rather than left alone: a flagged sample may be inf or nan, and
+        # 0 * nan is nan, which would poison the whole cell's sum.
+        v = np.where(w > 0.0, vis[:, :, block], 0.0)
+
+        yield t0, t1, w, v
+
+
+def _source_templates(rfi_phase, in_view, a1, a2, t0: int, t1: int, sources):
+    """Yield ``(s, up, read, conj(T))`` for each of ``sources`` up in a block.
+
+    ``up`` indexes the block's in-view times and ``read`` selects them from a
+    block array; ``conj(T)`` is ``(n_bl, n_freq, len(up))``.
+    """
+    block = slice(t0, t1)
+
+    for s in sources:
+        up = np.flatnonzero(in_view[s, block])
+        if up.size == 0:
+            continue
+        # A slice while the whole block is in view -- the common case, and no
+        # copy. The index array is only built where the source sets mid-block.
+        read = slice(None) if up.size == t1 - t0 else up
+
+        # conj(T_bl) = exp(-i(phi_p - phi_q)), evaluated only where the
+        # source is up: `rfi_phase` at a masked time is never read.
+        conj_e = np.exp(-1.0j * rfi_phase[s, :, :, block][:, :, read])
+
+        yield s, up, read, conj_e[a1] * np.conjugate(conj_e[a2])
+
+
 def matched_filter_light_curves(
     vis: NDArray,
     rfi_phase: NDArray,
@@ -1547,6 +1614,7 @@ def matched_filter_light_curves(
     in_view: Optional[NDArray] = None,
     exclude_autos: bool = True,
     max_mem_gb: float = 1.0,
+    antenna_factors: Optional[NDArray] = None,
 ) -> Tuple[NDArray, NDArray]:
     """Beam-form the data toward each source to estimate its source visibility.
 
@@ -1593,6 +1661,12 @@ def matched_filter_light_curves(
         de-rotate, only each antenna's own power.
     max_mem_gb : float, default 1.0
         Approximate cap on the working-array size of the time-chunk loop.
+    antenna_factors : Array (n_src, n_ant) complex, optional
+        Per-antenna factors ``c`` (see :func:`antenna_factors`). The template
+        becomes ``c_p conj(c_q) T_bl`` and the denominator, and so the error,
+        ``sum_bl w |c_p|^2 |c_q|^2`` per source. That error is the noise scale
+        of a fixed template: with factors fitted on this same data it is not
+        the uncertainty of the estimate.
 
     Returns
     -------
@@ -1626,40 +1700,37 @@ def matched_filter_light_curves(
         in_view = np.asarray(in_view, dtype=bool)
 
     num = np.zeros((n_src, n_freq, n_time), dtype=np.complex128)
-    den = np.zeros((n_freq, n_time), dtype=np.float64)
 
-    chunk = _time_chunk(n_bl, n_freq, max_mem_gb)
+    # The denominator is shared by every source under the unit template, and per
+    # source once each carries its own factors.
+    factored = antenna_factors is not None
+    if factored:
+        c = np.asarray(antenna_factors, dtype=np.complex128)
+        if c.shape != rfi_phase.shape[:2]:
+            raise ValueError(
+                f"antenna_factors has shape {c.shape}; expected (n_src, n_ant) = "
+                f"{rfi_phase.shape[:2]}."
+            )
+        # conj(c_p conj(c_q)) and its squared modulus, (n_src, n_bl).
+        factor_conj = np.conjugate(c[:, a1]) * c[:, a2]
+        gain = np.abs(factor_conj) ** 2
+        den = np.zeros((n_src, n_freq, n_time), dtype=np.float64)
+    else:
+        den = np.zeros((n_freq, n_time), dtype=np.float64)
 
-    for t0 in range(0, n_time, chunk):
-        t1 = min(t0 + chunk, n_time)
+    for t0, t1, w, v in _weighted_blocks(vis, weights, keep_bl, flags, max_mem_gb):
         block = slice(t0, t1)
 
-        # The weights only carry a time axis where the MS's noise column varies
-        # over the observation; otherwise the same values serve every block.
-        w = np.where(
-            keep_bl, weights[:, :, block] if weights.shape[2] > 1 else weights, 0.0
-        )
-        if flags is not None:
-            w = np.where(flags[:, :, block], 0.0, w)
-        w = np.broadcast_to(w, (n_bl, n_freq, t1 - t0))
+        if factored:
+            den[:, :, block] = np.tensordot(gain, w, axes=1)
+        else:
+            den[:, block] = w.sum(axis=0)
 
-        den[:, block] = w.sum(axis=0)
-        # Zeroed rather than left alone: a flagged sample may be inf or nan, and
-        # 0 * nan is nan, which would poison the whole cell's sum.
-        v = np.where(w > 0.0, vis[:, :, block], 0.0)
-
-        for s in range(n_src):
-            up = np.flatnonzero(in_view[s, block])
-            if up.size == 0:
-                continue
-            # A slice while the whole block is in view -- the common case, and no
-            # copy. The index array is only built where the source sets mid-block.
-            read = slice(None) if up.size == t1 - t0 else up
-
-            # conj(T_bl) = exp(-i(phi_p - phi_q)), evaluated only where the
-            # source is up: `rfi_phase` at a masked time is never read.
-            conj_e = np.exp(-1.0j * rfi_phase[s, :, :, block][:, :, read])
-            template_conj = conj_e[a1] * np.conjugate(conj_e[a2])
+        for s, up, read, template_conj in _source_templates(
+            rfi_phase, in_view, a1, a2, t0, t1, range(n_src)
+        ):
+            if factored:
+                template_conj *= factor_conj[s][:, None, None]
 
             # Transposed because an advanced index alongside a slice puts its own
             # axis first, so the left-hand side is (time, freq).
@@ -1671,7 +1742,9 @@ def matched_filter_light_curves(
     # light-curve reader maps back to "no signal known". Out of view is a zero,
     # the masked-signal convention, with a nan error so those cells are excluded
     # from the coverage statistic rather than counted as consistent with noise.
-    safe_den = np.where(den > 0.0, den, np.nan)[None]
+    safe_den = np.where(den > 0.0, den, np.nan)
+    if not factored:
+        safe_den = safe_den[None]
     visible = in_view[:, None, :]
 
     with np.errstate(invalid="ignore", divide="ignore"):
@@ -1686,6 +1759,519 @@ def matched_filter_light_curves(
         )
 
     return light_curves, error
+
+
+def _rank_one_objective(c, A, W) -> float:
+    """``1/2 sum_pq W_pq |A_pq - c_p conj(c_q)|^2`` over both triangles."""
+    return 0.5 * float(np.sum(W * np.abs(A - np.outer(c, np.conjugate(c))) ** 2))
+
+
+def _rank_one_derivatives(c, A, W):
+    """Gradient and Hessian of :func:`_rank_one_objective` in ``(Re c, Im c)``.
+
+    Both are half the real derivatives, which no step or sign depends on.
+    """
+    n = len(c)
+    d = W @ np.abs(c) ** 2
+    WA = W * A
+    g = c * d - WA @ c
+    N = WA - W * np.outer(c, np.conjugate(c))
+    B = W * np.outer(c, c)
+    H = np.block([
+        [np.diag(d) + B.real - N.real, B.imag + N.imag],
+        [B.imag - N.imag, np.diag(d) - B.real - N.real],
+    ])
+
+    return np.concatenate([g.real, g.imag]), H
+
+
+def _baseline_groups(W) -> list:
+    """Connected groups of the measured-baseline graph, as ``(idx, side)`` pairs.
+
+    ``idx`` holds a group's antennas. ``side`` is a boolean two-colouring of
+    them where the group is bipartite -- every measured baseline joins the two
+    sides -- and ``None`` otherwise.
+    """
+    adjacent = W > 0.0
+    todo = np.ones(len(W), dtype=bool)
+    groups = []
+
+    while todo.any():
+        level = np.full(len(W), -1)
+        frontier = np.zeros(len(W), dtype=bool)
+        frontier[np.argmax(todo)] = True
+        depth = 0
+        while frontier.any():
+            level[frontier] = depth
+            frontier = adjacent[frontier].any(axis=0) & (level < 0)
+            depth += 1
+
+        idx = np.flatnonzero(level >= 0)
+        side = level[idx] % 2 == 1
+        clash = adjacent[np.ix_(idx, idx)] & (side[:, None] == side[None, :])
+        groups.append((idx, None if clash.any() else side))
+        todo[idx] = False
+
+    return groups
+
+
+def _flat_is_symmetry(flat, c, root, groups, atol: float = 1e-3) -> bool:
+    """Whether the flat directions ``flat`` (unit columns) are exact symmetries.
+
+    ``flat`` is in the solver's scaled unknowns, ``root`` times the factors'
+    own, antenna by antenna.
+
+    The measured products are unchanged by a phase rotation of each connected
+    group and by an amplitude split of each bipartite one (``t c`` on one side,
+    ``c / t`` on the other). A baseline too weak to register joins its groups
+    only in name, so any per-antenna phase is let through. Amplitudes get no
+    such allowance: with the bipartite splits projected out, a flat direction
+    that still changes an antenna's modulus is an amplitude direction the data
+    do not resolve numerically. That can be a runaway, a valley the objective
+    falls along without end, though it need not be: a finite minimiser may
+    exist that the curvature is too weak to locate. ``atol`` is the modulus
+    part a unit direction may keep, well above what a weak coupling mixes in
+    and well below such a direction's, which is of order one.
+    """
+    n = len(c)
+    unit = np.where(np.abs(c) > 0.0, c / np.where(np.abs(c) > 0.0, np.abs(c), 1.0), 1.0)
+    radial = flat[:n] * unit.real[:, None] + flat[n:] * unit.imag[:, None]
+
+    for idx, side in groups:
+        if side is None:
+            continue
+        split = np.zeros(n)
+        split[idx] = root[idx] * np.abs(c[idx]) * np.where(side, -1.0, 1.0)
+        norm = np.linalg.norm(split)
+        if norm > 0.0:
+            split /= norm
+            radial = radial - np.outer(split, split @ radial)
+
+    return radial.size == 0 or np.linalg.norm(radial, axis=0).max() <= atol
+
+
+def _rank_one_newton(A, W, c, groups, n_iter: int, tol: float):
+    """Minimise :func:`_rank_one_objective` from ``c``; returns ``(c, usable)``.
+
+    A Levenberg-Marquardt iteration on the ``2 n`` real unknowns with the full
+    Hessian, built from the dense ``n x n`` statistics and scaled to a unit
+    diagonal, so a wide spread of antenna amplitudes does not set what counts
+    as flat: the Hessian is shifted
+    until it is positive definite, so every step is a descent direction, and
+    the shift is released near the solution, where convergence is quadratic. A
+    step is only taken where it does not raise the objective, and the shift is
+    bounded.
+
+    A small step, or an objective already at rounding level, is a candidate
+    stop, and is settled on the Hessian's own eigenvalues. Clear negative
+    curvature is a saddle: the iterate moves along that eigenvector by a line
+    search and the iteration goes on. Otherwise the undamped step is taken
+    through the pseudo-inverse, leaving out the flat directions -- curvature
+    below ``1e-10`` of the largest -- and the fit stops once that step moves
+    the measured products ``c_p conj(c_q)`` by less than ``tol``.
+
+    The stop is ``usable`` only if every flat direction left out is a symmetry
+    (:func:`_flat_is_symmetry`). Running out of ``n_iter``, or of damping, is
+    not usable either.
+    """
+    n = len(c)
+    measured = W > 0.0
+    f = _rank_one_objective(c, A, W)
+    # Rounding in the residuals of an exact fit, against the objective at zero.
+    f_exact = 1e-26 * _rank_one_objective(np.zeros(n), A, W)
+    floor, ceiling, mu = 1e-10, 1e12, 1e-3
+    eye = np.eye(2 * n)
+
+    def attempt(step):
+        """The stepped iterate, its objective, and whether the products moved."""
+        trial = c + step[:n] + 1j * step[n:]
+        f_trial = _rank_one_objective(trial, A, W)
+        if not np.isfinite(f_trial):
+            return trial, np.inf, False
+        outer = np.outer(c, np.conjugate(c))
+        change = np.abs(np.outer(trial, np.conjugate(trial)) - outer)[measured].max()
+        return trial, f_trial, change <= tol * np.abs(outer[measured]).max()
+
+    def scaled():
+        """The derivatives at ``c`` in units of each unknown's own curvature.
+
+        Jacobi scaling: an antenna far brighter than the rest would otherwise
+        set the scale every other direction's curvature is judged flat against.
+        """
+        g, H = _rank_one_derivatives(c, A, W)
+        root = np.sqrt(np.where(np.diag(H) > 0.0, np.diag(H), 1.0))
+        return g / root, H / np.outer(root, root), root
+
+    for _ in range(n_iter):
+        g, H, root = scaled()
+        if not np.all(np.isfinite(H)):
+            return c, False
+
+        small = f <= f_exact
+        if not small:
+            damped = H + mu * eye
+            try:
+                np.linalg.cholesky(damped)
+                step = np.linalg.solve(damped, -g)
+            except np.linalg.LinAlgError:
+                # Indefinite: each eigen-direction by its curvature's size, so
+                # the step descends along negative curvature too, and a soft
+                # direction is not damped by a stiff negative one.
+                lam, U = np.linalg.eigh(H)
+                live = np.abs(lam) > 1e-10 * np.abs(lam).max()
+                step = -U[:, live] @ ((U[:, live].T @ g) / (np.abs(lam[live]) + mu))
+
+            trial, f_trial, small = attempt(step / root)
+            # The allowance is rounding in the objective, which resolves a
+            # relative change of 1e-8 in the factors only to 1e-16.
+            accept = f_trial <= f * (1.0 + 1e-12)
+            if accept:
+                c, f = trial, f_trial
+            if not small:
+                if not accept and mu >= ceiling:
+                    return c, False
+                mu = max(mu / 10.0, floor) if accept else mu * 10.0
+                continue
+            if accept:
+                g, H, root = scaled()
+
+        lam, U = np.linalg.eigh(H)
+        cut = 1e-10 * np.abs(lam).max()
+
+        if lam[0] < -cut:
+            # A saddle. With no gradient to speak of both signs descend, so
+            # the best of a ladder of lengths either way is taken.
+            best, f_best = None, f
+            down = U[:, 0] / root
+            down /= np.linalg.norm(down)
+            for t in np.linalg.norm(c) * 0.5 ** np.arange(31):
+                for sign in (1.0, -1.0):
+                    trial, f_trial, _ = attempt(sign * t * down)
+                    if f_trial < f_best:
+                        best, f_best = trial, f_trial
+            if best is None:
+                return c, False
+            c, f, mu = best, f_best, 1e-3
+            continue
+
+        keep = lam > cut
+        usable = _flat_is_symmetry(U[:, ~keep], c, root[:n], groups)
+        if f <= f_exact:
+            return c, usable
+
+        trial, f_trial, small = attempt(
+            -U[:, keep] @ ((U[:, keep].T @ g) / lam[keep]) / root
+        )
+        accept = f_trial <= f * (1.0 + 1e-12)
+        if accept:
+            c, f = trial, f_trial
+        if small:
+            return c, usable
+        if not accept and mu >= ceiling:
+            return c, False
+        mu = floor if accept else mu * 10.0
+
+    return c, False
+
+
+def _rank_one_start(A, groups) -> NDArray:
+    """A start with every connected group of measured baselines in it.
+
+    The leading eigenvector of each group's own block of ``A``, scaled by the
+    root of its eigenvalue so the groups keep their relative amplitudes. The
+    leading eigenvector of the whole matrix can sit on one group alone, and a
+    group started at zero stays there. Unlike ``c = 1`` it is not stationary
+    for a sign pattern.
+    """
+    start = np.zeros(len(A), dtype=np.complex128)
+    for idx, _ in groups:
+        vals, vecs = np.linalg.eigh(A[np.ix_(idx, idx)])
+        start[idx] = np.sqrt(max(vals[-1], 0.0)) * vecs[:, -1]
+
+    return start
+
+
+def _log_amplitude_start(A, W, start) -> NDArray:
+    """``start`` with its moduli refitted to ``log |A_pq| = rho_p + rho_q``.
+
+    Linear least squares in the log amplitudes, weighted by ``W |A|^2``. An
+    eigenvector start is far from factors whose amplitudes span decades, and
+    the valley between the two is a slow one to walk; this start is exact on
+    noiseless data whatever the spread. The minimum-norm solution is taken, as
+    a bipartite group leaves the split of its amplitudes free.
+    """
+    weight = W * np.abs(A) ** 2
+    logs = np.log(np.where(weight > 0.0, np.abs(A), 1.0))
+    normal = np.diag(weight.sum(axis=1)) + weight
+    rho = np.linalg.lstsq(normal, (weight * logs).sum(axis=1), rcond=1e-12)[0]
+    unit = np.where(np.abs(start) > 0.0, start / np.where(np.abs(start) > 0.0, np.abs(start), 1.0), 1.0)
+
+    return np.exp(rho) * unit
+
+
+def _fix_gauge(c: NDArray) -> NDArray:
+    """Scale to unit mean power and rotate to the reference phase.
+
+    The reference is the sum of the factors, or the largest of them (lowest
+    index on a tie) where the sum all but vanishes and has no phase to fix.
+    """
+    c = c / np.sqrt(np.mean(np.abs(c) ** 2))
+    ref = c.sum()
+    if np.abs(ref) < 1e-6 * np.abs(c).sum():
+        ref = c[np.argmax(np.abs(c))]
+
+    return c * (np.conjugate(ref) / np.abs(ref))
+
+
+def _antenna_matrices(R, D, a1, a2, n_ant: int):
+    """Dense Hermitian ``R_pq / D_pq`` and symmetric ``D_pq``, both triangles."""
+    cross = a1 != a2
+    p, q = a1[cross], a2[cross]
+    M = np.zeros((n_ant, n_ant), dtype=np.complex128)
+    W = np.zeros((n_ant, n_ant), dtype=np.float64)
+    # R_qp = conj(R_pq); np.add.at so a repeated or reversed baseline adds.
+    np.add.at(M, (p, q), R[cross])
+    np.add.at(M, (q, p), np.conjugate(R[cross]))
+    np.add.at(W, (p, q), D[cross])
+    np.add.at(W, (q, p), D[cross])
+
+    return M / np.where(W > 0.0, W, 1.0), W
+
+
+def _rank_one_factors(A, W, previous, n_iter: int, tol: float):
+    """Fit ``c_p conj(c_q)`` to ``A_pq`` with weights ``W_pq`` over the antennas given.
+
+    Returns ``(c, usable)`` in the gauge of :func:`_fix_gauge`, or ``None``
+    where the statistics fix nothing. The problem is scaled to order one first,
+    so neither the visibility scale nor the weights' units reach the stopping
+    rule. The start is :func:`_rank_one_start`, that start with
+    :func:`_log_amplitude_start` moduli, or ``previous`` rescaled, whichever
+    has the lowest objective (the others are tried only if its fit is
+    unusable), and :func:`_rank_one_newton` never
+    leaves it for a worse point. What it reaches is a local minimum: saddles
+    are escaped, but no global search is made. A bipartite group's free
+    amplitude split is returned balanced, with equal mean power on its sides.
+    """
+    scale = np.sqrt(np.sum(W * np.abs(A) ** 2) / np.sum(W))
+    if not np.isfinite(scale) or scale == 0.0:
+        return None
+    A = A / scale
+    W = W / W.max()
+    groups = _baseline_groups(W)
+
+    starts = [_rank_one_start(A, groups)]
+    starts.append(_log_amplitude_start(A, W, starts[0]))
+    if previous is not None:
+        outer = np.outer(previous, np.conjugate(previous))
+        alpha = np.sum(W * (np.conjugate(outer) * A).real) / np.sum(W * np.abs(outer) ** 2)
+        starts.append(np.sqrt(max(alpha, 0.0)) * previous)
+    cost = [_rank_one_objective(start, A, W) for start in starts]
+    cost = np.where(np.isfinite(cost), cost, np.inf)
+
+    # The lowest start first; another only where that one's fit is unusable.
+    for i in np.argsort(cost, kind="stable"):
+        c, usable = _rank_one_newton(A, W, starts[i], groups, n_iter, tol)
+        if usable:
+            break
+    else:
+        return c, False
+    if not np.any(np.abs(c) > 0.0):
+        return None
+
+    for idx, side in groups:
+        if side is None:
+            continue
+        one, other = idx[~side], idx[side]
+        power = np.mean(np.abs(c[one]) ** 2), np.mean(np.abs(c[other]) ** 2)
+        if min(power) > 0.0:
+            t = (power[1] / power[0]) ** 0.25
+            c[one] *= t
+            c[other] /= t
+
+    return _fix_gauge(c), True
+
+
+def _factor_statistics(vis, rfi_phase, a1, a2, weights, flags, in_view, max_mem_gb,
+                       sources, factors=None):
+    """Per-baseline ``R = sum_ft w V conj(T) S`` and ``D = sum_ft w S^2``.
+
+    One pass of the time-chunk loop for ``sources``. The profile ``S`` is one
+    where ``factors`` is ``None``, and otherwise ``max(Re S_hat, 0)`` of the
+    filter with those factors in its template, formed block by block so it is
+    never held for the whole observation.
+    """
+    n_src, n_bl = rfi_phase.shape[0], vis.shape[0]
+    R = np.zeros((n_src, n_bl), dtype=np.complex128)
+    D = np.zeros((n_src, n_bl), dtype=np.float64)
+    # Autocorrelations carry the antenna's own noise power, not |c_p|^2 S.
+    keep_bl = (a1 != a2)[:, None, None]
+
+    for t0, t1, w, v in _weighted_blocks(vis, weights, keep_bl, flags, max_mem_gb):
+        for s, _, read, template_conj in _source_templates(
+            rfi_phase, in_view, a1, a2, t0, t1, sources
+        ):
+            ws = w[:, :, read]
+            z = ws * v[:, :, read] * template_conj
+
+            if factors is None:
+                R[s] += z.sum(axis=(1, 2))
+                D[s] += ws.sum(axis=(1, 2))
+                continue
+
+            factor_conj = np.conjugate(factors[s, a1]) * factors[s, a2]
+            num = np.tensordot(factor_conj, z, axes=1).real
+            den = np.tensordot(np.abs(factor_conj) ** 2, ws, axes=1)
+            profile = np.where(den > 0.0, np.maximum(num, 0.0) / np.where(den > 0.0, den, 1.0), 0.0)
+
+            R[s] += np.tensordot(z, profile, axes=2)
+            D[s] += np.tensordot(ws, profile**2, axes=2)
+
+    return R, D
+
+
+def antenna_factors(
+    vis: NDArray,
+    rfi_phase: NDArray,
+    a1: NDArray,
+    a2: NDArray,
+    noise=None,
+    flags: Optional[NDArray] = None,
+    in_view: Optional[NDArray] = None,
+    max_mem_gb: float = 1.0,
+    n_iter: int = 1000,
+    tol: float = 1e-8,
+    n_refine: int = 30,
+) -> NDArray:
+    """One complex factor per (source, antenna), measured from the de-rotated data.
+
+    Per source, with the others treated as noise, the model is
+    ``V_pq = c_p conj(c_q) T_pq S`` with ``S(f, t) >= 0``: on an uncalibrated
+    observation ``c`` carries the antenna gains toward that source. Given a
+    profile ``S`` the factors are the weighted rank-1 least-squares fit of
+    ``c_p conj(c_q)`` to ``R_pq / D_pq`` with weights ``D_pq``, where
+    ``R_pq = sum_ft w V_pq conj(T_pq) S`` and ``D_pq = sum_ft w S^2`` over the
+    in-view, unflagged samples. The first fit takes ``S = 1``. Each refinement
+    round then takes ``S = max(Re S_hat, 0)`` from the filter with the current
+    factors and fits again, because under baseline-dependent flags or weights
+    each baseline averages a different mean flux and the first fit is biased.
+    A source stops once its measured products move by less than ``tol``.
+
+    Only the products ``c_p conj(c_q)`` on measured baselines are identifiable.
+    Antenna groups with no measured baseline between them keep an arbitrary
+    relative phase. A group whose measured baselines all join two sets of
+    antennas (a single baseline is the smallest) leaves the split of amplitude
+    between the sets free, and it is returned balanced: equal mean power on
+    the two. Each fit is a local minimum: saddles are escaped, but no global
+    search is made.
+
+    A fit that is no use as a seed falls back to the unit template. On a sparse,
+    noisy baseline graph the objective can keep falling as some antennas grow
+    and others shrink, which fits the measured products and leaves the
+    unmeasured ones wild. The guard is an amplitude direction left numerically
+    unresolved, which can indicate such a runaway but does not prove one. A
+    source whose fit ends on one, or runs out of ``n_iter``, in the first
+    fit or a later round, gets factors of exactly ``1``, is not refined
+    further, and raises one ``RuntimeWarning`` naming it.
+
+    Autocorrelations are never used. Each pass runs the time-chunk loop of
+    :func:`matched_filter_light_curves`, so ``max_mem_gb`` means what it means
+    there, and a call costs up to ``n_refine + 1`` passes over the data.
+
+    Parameters
+    ----------
+    vis, rfi_phase, a1, a2, noise, flags, in_view, max_mem_gb
+        As in :func:`matched_filter_light_curves`.
+    n_iter : int, default 1000
+        Most steps of one rank-1 fit, rejected ones and saddle escapes
+        included. A source whose fit runs out falls back to unit factors, as
+        above; raising ``n_iter`` does not rescue a fit whose amplitudes the
+        data leave unresolved.
+    tol : float, default 1e-8
+        Relative change of the measured products at which a fit, and the
+        refinement, stop.
+    n_refine : int, default 30
+        Most refinement rounds after the first fit. Reaching it is not an
+        error: the factors are then a partly refined seed.
+
+    Returns
+    -------
+    Array (n_src, n_ant) complex128
+        The factors, scaled to ``mean_p |c_p|^2 == 1`` and rotated so ``sum_p
+        c_p`` is real and positive -- or, where that sum all but vanishes, so
+        the largest factor is -- over the antennas the source constrains. An
+        antenna with no weight on any baseline, and every antenna of a source
+        with no weight at all, is exactly ``1``: the unit template.
+    """
+    vis = np.asarray(vis)
+    rfi_phase = np.asarray(rfi_phase)
+    a1 = np.asarray(a1)
+    a2 = np.asarray(a2)
+
+    n_src, n_ant = rfi_phase.shape[:2]
+    weights = _weight_source(noise, vis.shape)
+
+    if in_view is None:
+        in_view = np.ones((n_src, vis.shape[2]), dtype=bool)
+    else:
+        in_view = np.asarray(in_view, dtype=bool)
+
+    factors = np.ones((n_src, n_ant), dtype=np.complex128)
+    constrained = {}
+    active = list(range(n_src))
+
+    for round_ in range(n_refine + 1):
+        R, D = _factor_statistics(
+            vis, rfi_phase, a1, a2, weights, flags, in_view, max_mem_gb, active,
+            factors=factors if round_ else None,
+        )
+
+        refining = []
+        for s in active:
+            A, W = _antenna_matrices(R[s], D[s], a1, a2, n_ant)
+            idx = np.flatnonzero(W.sum(axis=1) > 0.0)
+            # A profile that drops an antenna the weights constrained has
+            # nothing better to say than the previous round.
+            if idx.size == 0 or not np.array_equal(idx, constrained.setdefault(s, idx)):
+                continue
+
+            sub = np.ix_(idx, idx)
+            previous = factors[s, idx]
+            fit = _rank_one_factors(
+                A[sub], W[sub], previous if round_ else None, n_iter, tol
+            )
+            if fit is None:
+                continue
+            c, usable = fit
+            if not usable:
+                # No seed is better than a wild one: the unit template, for
+                # good, whichever round the fit was lost in.
+                factors[s] = 1.0
+                warnings.warn(
+                    f"antenna_factors: the factor fit of source {s} did not "
+                    f"converge within n_iter={n_iter} steps, or left an antenna "
+                    "amplitude direction numerically unresolved; falling back "
+                    "to unit factors for this source.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                continue
+
+            moved = np.abs(
+                np.outer(c, np.conjugate(c)) - np.outer(previous, np.conjugate(previous))
+            )[W[sub] > 0.0].max()
+            factors[s, idx] = c
+            if round_ == 0 or moved > tol:
+                refining.append(s)
+
+        active = refining
+        if not active:
+            break
+
+    return factors
+
+
+#: The function, for the drivers whose ``antenna_factors`` keyword shadows it.
+_antenna_factors = antenna_factors
 
 
 # ---------------------------------------------------------------------------
@@ -3204,6 +3790,7 @@ def light_curves_from_config(
     exclude_autos: bool = True,
     max_mem_gb: float = 1.0,
     offset_fit: Optional[dict] = None,
+    antenna_factors: bool = False,
 ) -> dict:
     """Matched-filter light curves from an already-loaded :class:`TabConfig`.
 
@@ -3235,11 +3822,19 @@ def light_curves_from_config(
         Settings for the along-track offset search; see
         :func:`attach_offset_fits`. With it, each satellite's ``tau`` is measured
         first and the curves are extracted at the offset it found.
+    antenna_factors : bool, default False
+        Solve :func:`antenna_factors` first, from the same inputs as the filter
+        (it never uses the autocorrelations, whatever ``exclude_autos`` says),
+        and extract the curves with them in the template.
 
     Returns
     -------
     dict
-        See :func:`_lc_result`.
+        See :func:`_lc_result`. With ``antenna_factors`` it also carries
+        ``"antenna_factors"``, ``(n_rfi_real, n_ant)`` complex, and has no
+        ``"z"``: the factors are fitted on the data they then filter, so
+        ``error`` is the noise scale of a fixed template and pure noise would
+        read as a large ``z``. :func:`coverage_stats` refuses such a result.
     """
     if vis is None:
         vis = tab_config.vis_obs
@@ -3289,16 +3884,23 @@ def light_curves_from_config(
     else:
         in_view = np.asarray(rfi_mask, dtype=bool)[:n_real]
 
-    light_curves, error = matched_filter_light_curves(
-        np.asarray(vis),
-        rfi_phase,
-        np.asarray(tab_config.a1),
-        np.asarray(tab_config.a2),
+    filter_args = (
+        np.asarray(vis), rfi_phase, np.asarray(tab_config.a1), np.asarray(tab_config.a2)
+    )
+    filter_kwargs = dict(
         noise=_resolve_noise(getattr(tab_config, "noise", None), "the config"),
         flags=flags,
         in_view=in_view,
-        exclude_autos=exclude_autos,
         max_mem_gb=max_mem_gb,
+    )
+    # The factors never use the autocorrelations; `exclude_autos` is the filter's.
+    factors = (
+        _antenna_factors(*filter_args, **filter_kwargs) if antenna_factors else None
+    )
+
+    light_curves, error = matched_filter_light_curves(
+        *filter_args, **filter_kwargs, exclude_autos=exclude_autos,
+        antenna_factors=factors,
     )
 
     result = _lc_result(
@@ -3311,6 +3913,11 @@ def light_curves_from_config(
         tab_config.config.data.corr,
         in_view=in_view,
     )
+    if factors is not None:
+        result["antenna_factors"] = factors
+        # The template was fitted on the data it filters, so `error` is a
+        # fixed-template noise scale and Re(S_hat) / error is not a significance.
+        del result["z"]
 
     if fits is None:
         return result
