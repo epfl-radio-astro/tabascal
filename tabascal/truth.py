@@ -20,7 +20,8 @@ arrays aligned to the prediction layout.
 import os
 from typing import Dict, List, Optional
 
-import jax.numpy as jnp
+import jax
+import numpy as np
 import xarray as xr
 
 from tabascal.ms import get_observation_data_type
@@ -39,8 +40,13 @@ _GAINS_VARS = ["gains_ants", "gains_ant", "gains"]
 _RFI_A_VARS = ["rfi_tle_sat_A"]
 
 
-def _zarr_path(config: Dict) -> Optional[str]:
-    return config.get("data", {}).get("zarr_path")
+def _zarr_path(config) -> Optional[str]:
+    from tabascal.schema import RunConfig
+
+    if isinstance(config, RunConfig):
+        return config.data.truth_zarr
+    data = config.get("data", {}) if isinstance(config, dict) else {}
+    return data.get("truth_zarr") or data.get("zarr_path")
 
 
 def _first_present(xds, candidates: List[str]) -> Optional[str]:
@@ -50,7 +56,7 @@ def _first_present(xds, candidates: List[str]) -> Optional[str]:
     return None
 
 
-def available_truth(config: Dict) -> Dict[str, bool]:
+def available_truth(config) -> Dict[str, bool]:
     """Report which truth quantities are present in the sim zarr.
 
     Never raises on a missing/unreadable zarr -- returns all-False so callers can decide
@@ -71,29 +77,26 @@ def available_truth(config: Dict) -> Dict[str, bool]:
     return flags
 
 
-def _required_truth(config: Dict) -> Dict[str, str]:
+def _required_truth(config) -> Dict[str, str]:
     """Map each truth quantity the config *requires* to a human-readable reason.
 
     Truth is required when a component is initialised at truth, or when truth plots are
     requested (they read the truth to overlay it).
     """
-    required: Dict[str, str] = {}
-    ast = config.get("ast", {})
-    rfi = config.get("rfi", {})
-    plots = config.get("plots", {})
+    from tabascal.schema import RunConfig, validate_config
 
-    if ast.get("init") == "truth":
-        required["vis_ast"] = "ast.init: truth"
-    if rfi.get("init") == "truth":
-        required["rfi_A"] = "rfi.init: truth"
-    if plots.get("truth"):
-        # truth plots overlay the true ast and rfi visibilities
+    cfg = config if isinstance(config, RunConfig) else validate_config(config)
+    required: Dict[str, str] = {}
+    for spec in cfg.model.components:
+        for qty, reason in spec.config.requires_truth(spec.ref).items():
+            required.setdefault(qty, reason)
+    if cfg.plots.truth:
         required.setdefault("vis_ast", "plots.truth")
         required.setdefault("vis_rfi", "plots.truth")
     return required
 
 
-def require_truth(config: Dict) -> None:
+def require_truth(config) -> None:
     """Fail fast if the config needs truth that the sim zarr does not provide.
 
     Mirrors :func:`tabascal.scripts._run_tabascal_impl.assert_precision_supported`: it runs
@@ -128,12 +131,31 @@ def require_truth(config: Dict) -> None:
         )
 
 
-def _read_vis(xds, var: str) -> jnp.ndarray:
+def _host(x) -> np.ndarray:
+    """``x`` as a host array in the dtype JAX would give it in this run's precision.
+
+    The truth is read on the host and stays there: it is only ever compared
+    with predictions, which is done on the host too (see
+    :func:`tabascal.tab_tools.print_truth_metrics`). On the device it was a
+    visibility-sized array per quantity, replicated on every device under
+    sharding. The dtype is the one ``jnp.asarray`` would have given it, so a
+    complex128 simulation does not double the host copy in single precision.
+    """
+    x = np.asarray(x)
+    return x.astype(jax.dtypes.canonicalize_dtype(x.dtype), copy=False)
+
+
+def _read_cube(xds, var: str) -> np.ndarray:
+    """Read a (n_time, n_row, n_freq) variable as (n_row, n_freq, n_time), on the host."""
+    return np.ascontiguousarray(_host(xds[var].data.compute()).transpose(1, 2, 0))
+
+
+def _read_vis(xds, var: str) -> np.ndarray:
     """Read a (n_time, n_bl, n_freq) visibility variable as (n_bl, n_freq, n_time)."""
-    return jnp.transpose(jnp.asarray(xds[var].data.compute()), (1, 2, 0))
+    return _read_cube(xds, var)
 
 
-def read_true_vis_ast(zarr_path: str, data_col: Optional[str] = None) -> jnp.ndarray:
+def read_true_vis_ast(zarr_path: str, data_col: Optional[str] = None) -> np.ndarray:
     """Read the true astronomical visibilities as ``(n_bl, n_freq, n_time)``.
 
     When ``data_col`` is given the read honours :func:`get_observation_data_type` (zeroing
@@ -144,29 +166,29 @@ def read_true_vis_ast(zarr_path: str, data_col: Optional[str] = None) -> jnp.nda
     xds = xr.open_zarr(zarr_path)
     vis_ast = _read_vis(xds, _first_present(xds, _VIS_AST_VARS) or "vis_ast")
     if data_col is not None and not get_observation_data_type(data_col)["ast"]:
-        return jnp.zeros_like(vis_ast)
+        return np.zeros_like(vis_ast)
     return vis_ast
 
 
-def read_true_vis_rfi(zarr_path: str, data_col: Optional[str] = None) -> jnp.ndarray:
+def read_true_vis_rfi(zarr_path: str, data_col: Optional[str] = None) -> np.ndarray:
     """Read the true RFI visibilities as ``(n_bl, n_freq, n_time)``."""
     xds = xr.open_zarr(zarr_path)
     vis_rfi = _read_vis(xds, _first_present(xds, _VIS_RFI_VARS) or "vis_rfi")
     if data_col is not None and not get_observation_data_type(data_col)["rfi"]:
-        return jnp.zeros_like(vis_rfi)
+        return np.zeros_like(vis_rfi)
     return vis_rfi
 
 
-def read_true_gains(zarr_path: str) -> Optional[jnp.ndarray]:
+def read_true_gains(zarr_path: str) -> Optional[np.ndarray]:
     """Read the true gains as ``(n_ant, n_freq, n_time)`` if present, else ``None``."""
     xds = xr.open_zarr(zarr_path)
     var = _first_present(xds, _GAINS_VARS)
     if var is None:
         return None
-    return jnp.transpose(jnp.asarray(xds[var].data.compute()), (1, 2, 0))
+    return _read_cube(xds, var)
 
 
-def load_truth(tab_config) -> Dict[str, jnp.ndarray]:
+def load_truth(tab_config) -> Dict[str, np.ndarray]:
     """Build the evaluation ``truth`` dict consumed by RMSE reporting and plotting.
 
     Always returns the keys ``vis_ast``, ``vis_rfi`` and ``gains`` so existing consumers
@@ -180,15 +202,17 @@ def load_truth(tab_config) -> Dict[str, jnp.ndarray]:
     n_bl, n_freq, n_time = tab_config.n_bl, tab_config.n_freq, tab_config.n_time
     n_ant = tab_config.n_ant
 
-    nan_vis = jnp.nan * jnp.zeros((n_bl, n_freq, n_time), dtype=complex)
-    nan_gains = jnp.nan * jnp.ones((n_ant, n_freq, n_time), dtype=complex)
+    dtype = jax.dtypes.canonicalize_dtype(complex)
+    nan_vis = np.full((n_bl, n_freq, n_time), np.nan, dtype=dtype)
+    nan_gains = np.full((n_ant, n_freq, n_time), np.nan, dtype=dtype)
     truth = {"vis_ast": nan_vis, "vis_rfi": nan_vis, "gains": nan_gains}
 
-    path = _zarr_path(tab_config.args)
+    cfg = getattr(tab_config, "config", None)
+    path = _zarr_path(cfg) if cfg is not None else None
     if not path or not os.path.exists(path):
         return truth
 
-    have = available_truth(tab_config.args)
+    have = available_truth(cfg)
     if have["vis_ast"]:
         truth["vis_ast"] = read_true_vis_ast(path)
     if have["vis_rfi"]:
@@ -200,6 +224,6 @@ def load_truth(tab_config) -> Dict[str, jnp.ndarray]:
     return truth
 
 
-def has_truth(truth: Dict[str, jnp.ndarray]) -> bool:
+def has_truth(truth: Dict[str, np.ndarray]) -> bool:
     """True if *any* truth quantity in ``truth`` is real (not all-NaN)."""
-    return any(not bool(jnp.all(jnp.isnan(v))) for v in truth.values())
+    return any(not bool(np.all(np.isnan(v))) for v in truth.values())
