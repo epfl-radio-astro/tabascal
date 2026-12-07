@@ -4,7 +4,7 @@ model:
     # RFI phase, signal and visibilities on the data grid, each cell
     # integrated in closed form (docs/analytic_rfi_vis.md)
     - trajectory.FixedOrbit:
-        norad_ids: [20452, 38833, 45854]
+        norad_ids: [48058, 48067, 49192]  # sim_target_8A.yaml's, ascending
     - rfi_signal.ComplexRFIVarAnt:
         init: truth
         mean: zeros
