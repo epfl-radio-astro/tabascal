@@ -4,6 +4,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -82,10 +83,10 @@ class PipelineTestConfig:
             re-measured for the ast.gp_cov.std change.
         requires_double: True if any component only runs in double precision; the
             case is skipped under single precision (``--x64 false``).
-        rfi_backend: ``rfi.backend`` of the ``rfi_vis`` component, merged into the
-            template's ``rfi`` section; None leaves the component's default.
-        signal_type: ``rfi.signal_type``, merged the same way; None leaves the
-            template's (real).
+        rfi_backend: ``backend`` of the ``rfi_vis`` component, merged into the
+            template's; None leaves the component's default.
+        signal_type: ``signal_type`` of the ``rfi_signal`` component, merged the
+            same way; None leaves the template's (real).
         orbit_dir: ``--extra-orbit-dir`` of the run; None gives the simulation's own
             records (its ``input_data/used_orbits.json``), so the model's orbits are
             the simulated ones.
@@ -114,30 +115,81 @@ class PipelineTestConfig:
     )
 
 
+def _build_pipeline_components(
+    template_components: list[Any],
+    target_specs: list[str],
+    rfi_backend: str | None = None,
+    signal_type: str | None = None,
+) -> list[Any]:
+    """Build a compartmentalized component list for a pipeline test case.
+
+    Preserves the parameter dictionaries from ``tests/data/tab_target.yaml``
+    (NORAD IDs, RFI GP settings, integration factors, AST GP settings) while
+    swapping component classes and optionally overriding ``backend`` on the
+    ``rfi_vis.*`` component and ``signal_type`` on the ``rfi_signal.*`` one.
+    """
+    template_params: dict[str, dict[str, Any]] = {}
+    for entry in template_components:
+        if isinstance(entry, dict):
+            ((ref, params),) = entry.items()
+            module = ref.split(".")[0]
+            template_params[module] = dict(params or {})
+
+    built: list[Any] = []
+    for spec in target_specs:
+        module, _, cls_name = spec.partition(".")
+        if module == "trajectory" and cls_name == "PhaseCalculationRFIFine":
+            built.append(spec)
+        elif module == "trajectory":
+            built.append({spec: dict(template_params.get("trajectory", {}))})
+        elif module == "rfi_signal":
+            params = dict(template_params.get("rfi_signal", {}))
+            if signal_type is not None:
+                params["signal_type"] = signal_type
+            built.append({spec: params})
+        elif module == "rfi_vis":
+            params = dict(template_params.get("rfi_vis", {}))
+            if cls_name == "AnalyticVis":
+                params.pop("time_int_factor", None)
+                params.pop("min_time_bins", None)
+                params.pop("max_time_bins", None)
+            if rfi_backend is not None:
+                params["backend"] = rfi_backend
+            built.append({spec: params} if params else spec)
+        elif module == "ast_vis":
+            built.append({spec: dict(template_params.get("ast_vis", {}))})
+        elif module == "gains":
+            built.append(spec)
+        else:
+            built.append(spec)
+    return built
+
+
 def _run_pipeline(
     provide_test_data: Path,
     tmp_path: Path,
     t_config: PipelineTestConfig,
     precision: str,
 ) -> tuple[int, str, str]:
+    from tabascal.config import yaml_load
+
     data_dir = Path(__file__).parent / "data"
     config_template = data_dir / "tab_target.yaml"
     config_path = tmp_path / "tab_target.yaml"
 
+    template = yaml_load(config_template)
+    components = _build_pipeline_components(
+        template["model"]["components"],
+        t_config.components,
+        rfi_backend=t_config.rfi_backend,
+        signal_type=t_config.signal_type,
+    )
     config_mod: dict = {
-        "model": {"components": t_config.components, "precision": precision}
+        "model": {"components": components, "precision": precision}
     }
-    rfi_mod = {
-        k: v
-        for k, v in (("backend", t_config.rfi_backend), ("signal_type", t_config.signal_type))
-        if v is not None
-    }
-    if rfi_mod:
-        from tabascal.config import yaml_load
-
-        # The whole section: read_and_modify_yaml replaces top-level sections.
-        rfi = dict(yaml_load(config_template)["rfi"])
-        config_mod["rfi"] = {**rfi, **rfi_mod}
+    # Whole sections, not merged into the template's: read_and_modify_yaml
+    # replaces top-level sections, and the reference values were measured that
+    # way -- {"opt": {...}} overrides the template's opt section wholesale.
     config_mod.update(t_config.config_overrides)
     read_and_modify_yaml(config_mod, config_template, config_path)
 
@@ -344,12 +396,12 @@ trajectory_configs = [
         PipelineTestConfig(
             "sim_target_8A.yaml",
             [
-                "trajectory:FixedOrbitFine",
-                "trajectory:PhaseCalculationRFIFine",
-                "rfi_signal:ComplexRFIVarAntFine",
-                "rfi_vis:RiemannVisFine",
-                "ast_vis:GPVisAst",
-                "gains:UnitaryGains",
+                "trajectory.FixedOrbitFine",
+                "trajectory.PhaseCalculationRFIFine",
+                "rfi_signal.ComplexRFIVarAntFine",
+                "rfi_vis.RiemannVisFine",
+                "ast_vis.GPVisAst",
+                "gains.UnitaryGains",
             ],
             # requires_double (phase trajectory needs fp64), so this runs in fp64 only.
             # Measured opt-point values, double precision (gains identity -> RMSE 0):
@@ -377,30 +429,29 @@ trajectory_configs = [
         PipelineTestConfig(
             "sim_target_8A.yaml",
             [
-                "trajectory:NoDragOrbitFine",
-                "trajectory:PhaseCalculationRFIFine",
-                "rfi_signal:ComplexRFIVarAntFine",
-                "rfi_vis:RiemannVisFine",
-                "ast_vis:GPVisAst",
-                "gains:UnitaryGains",
+                "trajectory.NoDragOrbitFine",
+                "trajectory.PhaseCalculationRFIFine",
+                "rfi_signal.ComplexRFIVarAntFine",
+                "rfi_vis.RiemannVisFine",
+                "ast_vis.GPVisAst",
+                "gains.UnitaryGains",
             ],
             # requires_double, so this runs in fp64 only. Starts from the previous day's
-            # TLEs (_PREV_DAY_ORBITS) and fits the orbit, max_iter 200. The fit does not
-            # recover the orbit: the orbit prior is km-wide at the observation, so it leaves
-            # even the true orbit (#282). These references record that behaviour, far from
+            # TLEs (_PREV_DAY_ORBITS) and fits the orbit, 200 steps at the default epsilon.
+            # The fit does not recover the orbit: the orbit prior is km-wide at the
+            # observation, so it leaves even the true orbit (#282). These references record that behaviour, far from
             # FixedOrbitFine's 0.956 on the simulated orbits and above its 1.51 on these
             # TLEs; they should drop when #282 is fixed. Measured opt-point values, double
             # precision (gains identity -> RMSE 0; NoDragOrbitFine and OrbitFine agree):
             #   arch | chi2               | ast NRMSE(noise) ast sig | rfi NRMSE(noise) rfi sig
-            #   ARM  | 3.0094970521636224 |     0.2299       4.2      |     2.092        1.2
-            #   x86  | 3.0094971569404736 |     0.2299       4.2      |     2.092        1.2
-            chi2_ref=3.0094971569404736,
+            #   ARM  | 2.6800152940583497 |     0.2238       5.0      |     1.922        1.3
+            chi2_ref=2.6800152940583497,
             requires_double=True,
             orbit_dir=_PREV_DAY_ORBITS,
             config_overrides={"opt": {"max_iter": 200}},
             metrics_ref={
                 "ast": {"NRMSE(noise)": (0.215, 0.248), "bias_significance": (0.0, 5.5)},
-                "rfi": {"NRMSE(noise)": (1.95, 2.25), "bias_significance": (0.0, 2.0)},
+                "rfi": {"NRMSE(noise)": (1.80, 2.05), "bias_significance": (0.0, 2.0)},
                 "gains": {"RMSE": (0.0, 1e-6)},
             },
         ),
@@ -410,30 +461,29 @@ trajectory_configs = [
         PipelineTestConfig(
             "sim_target_8A.yaml",
             [
-                "trajectory:OrbitFine",
-                "trajectory:PhaseCalculationRFIFine",
-                "rfi_signal:ComplexRFIVarAntFine",
-                "rfi_vis:RiemannVisFine",
-                "ast_vis:GPVisAst",
-                "gains:UnitaryGains",
+                "trajectory.OrbitFine",
+                "trajectory.PhaseCalculationRFIFine",
+                "rfi_signal.ComplexRFIVarAntFine",
+                "rfi_vis.RiemannVisFine",
+                "ast_vis.GPVisAst",
+                "gains.UnitaryGains",
             ],
             # requires_double, so this runs in fp64 only. Starts from the previous day's
-            # TLEs (_PREV_DAY_ORBITS) and fits the orbit, max_iter 200. The fit does not
-            # recover the orbit: the orbit prior is km-wide at the observation, so it leaves
-            # even the true orbit (#282). These references record that behaviour, far from
+            # TLEs (_PREV_DAY_ORBITS) and fits the orbit, 200 steps at the default epsilon.
+            # The fit does not recover the orbit: the orbit prior is km-wide at the
+            # observation, so it leaves even the true orbit (#282). These references record that behaviour, far from
             # FixedOrbitFine's 0.956 on the simulated orbits and above its 1.51 on these
             # TLEs; they should drop when #282 is fixed. Measured opt-point values, double
             # precision (gains identity -> RMSE 0; NoDragOrbitFine and OrbitFine agree):
             #   arch | chi2               | ast NRMSE(noise) ast sig | rfi NRMSE(noise) rfi sig
-            #   ARM  | 3.0093592988056543 |     0.2299       4.2      |     2.092        1.2
-            #   x86  | 3.009359403453889  |     0.2299       4.2      |     2.092        1.2
-            chi2_ref=3.009359403453889,
+            #   ARM  | 2.679875264790877  |     0.2238       5.0      |     1.922        1.3
+            chi2_ref=2.679875264790877,
             requires_double=True,
             orbit_dir=_PREV_DAY_ORBITS,
             config_overrides={"opt": {"max_iter": 200}},
             metrics_ref={
                 "ast": {"NRMSE(noise)": (0.215, 0.248), "bias_significance": (0.0, 5.5)},
-                "rfi": {"NRMSE(noise)": (1.95, 2.25), "bias_significance": (0.0, 2.0)},
+                "rfi": {"NRMSE(noise)": (1.80, 2.05), "bias_significance": (0.0, 2.0)},
                 "gains": {"RMSE": (0.0, 1e-6)},
             },
         ),
@@ -458,11 +508,11 @@ rfi_vis_configs = [
         PipelineTestConfig(
             "sim_target_8A.yaml",
             [
-                "trajectory:FixedOrbitFine",
-                "rfi_signal:ComplexRFIVarAntFine",
-                "rfi_vis:RiemannVisFine",
-                "ast_vis:GPVisAst",
-                "gains:UnitaryGains",
+                "trajectory.FixedOrbitFine",
+                "rfi_signal.ComplexRFIVarAntFine",
+                "rfi_vis.RiemannVisFine",
+                "ast_vis.GPVisAst",
+                "gains.UnitaryGains",
             ],
             rfi_backend="jax",
             # The one complex case: every other case fits the template's real signal.
@@ -499,11 +549,11 @@ rfi_vis_configs = [
         PipelineTestConfig(
             "sim_target_8A.yaml",
             [
-                "trajectory:FixedOrbitFine",
-                "rfi_signal:ComplexRFIVarAntFine",
-                "rfi_vis:RiemannVisFine",
-                "ast_vis:GPVisAst",
-                "gains:UnitaryGains",
+                "trajectory.FixedOrbitFine",
+                "rfi_signal.ComplexRFIVarAntFine",
+                "rfi_vis.RiemannVisFine",
+                "ast_vis.GPVisAst",
+                "gains.UnitaryGains",
             ],
             # The default rfi.backend, ffi. Only chi2 is asserted -- the FFI kernel is the
             # unit under test; its truth metrics match FixedOrbitFine+PhaseCalculationRFIFine,
@@ -523,11 +573,11 @@ rfi_vis_configs = [
         PipelineTestConfig(
             "sim_target_8A.yaml",
             [
-                "trajectory:FixedOrbit",
-                "rfi_signal:ComplexRFIVarAnt",
-                "rfi_vis:AnalyticVis",
-                "ast_vis:GPVisAst",
-                "gains:UnitaryGains",
+                "trajectory.FixedOrbit",
+                "rfi_signal.ComplexRFIVarAnt",
+                "rfi_vis.AnalyticVis",
+                "ast_vis.GPVisAst",
+                "gains.UnitaryGains",
             ],
             # The data-grid route: the RiemannVisFine model with the signal and
             # phase on the data grid and each cell integrated in closed form.
@@ -689,19 +739,16 @@ def test_pipeline_writes_into_its_own_run_directory(
 
     data_dir = Path(__file__).parent / "data"
     config_path = tmp_path / "tab_target.yaml"
+    from tabascal.config import yaml_load
+
+    template = yaml_load(data_dir / "tab_target.yaml")
     read_and_modify_yaml(
         {
             "model": {
-                "components": [
-                    "trajectory:FixedOrbitFine",
-                    "rfi_signal:ComplexRFIVarAntFine",
-                    "rfi_vis:RiemannVisFine",
-                    "ast_vis:GPVisAst",
-                    "gains:UnitaryGains",
-                ],
+                "components": template["model"]["components"],
                 "precision": precision,
             },
-            "opt": {"epsilon": 1e-3, "max_iter": 1, "dual_run": False, "guide": "map"},
+            "opt": {"epsilon": 1e-3, "max_iter": 1},
             "plots": {"losses": True},
         },
         data_dir / "tab_target.yaml",
@@ -758,12 +805,12 @@ def test_pipeline_writes_into_its_own_run_directory(
 
 def _sharded_components(rfi_vis: str) -> list[str]:
     return [
-        "trajectory:FixedOrbitFine",
-        "trajectory:PhaseCalculationRFIFine",
-        "rfi_signal:ComplexRFIVarAntFine",
-        f"rfi_vis:{rfi_vis}",
-        "ast_vis:GPVisAst",
-        "gains:UnitaryGains",
+        "trajectory.FixedOrbitFine",
+        "trajectory.PhaseCalculationRFIFine",
+        "rfi_signal.ComplexRFIVarAntFine",
+        f"rfi_vis.{rfi_vis}",
+        "ast_vis.GPVisAst",
+        "gains.UnitaryGains",
     ]
 
 
@@ -782,26 +829,28 @@ def _prepare_sharded_run(
     rfi_backend: str | None = None,
 ) -> tuple[list[str], Path]:
     """Copy the 8A/3-satellite sim into ``work_dir`` and build the run command."""
+    from tabascal.config import yaml_load
+
     out_dir = _copy_sim(provide_test_data, work_dir)
     data_dir = Path(__file__).parent / "data"
 
     config_path = work_dir / "tab_target.yaml"
+    template = yaml_load(data_dir / "tab_target.yaml")
+    components = _build_pipeline_components(
+        template["model"]["components"],
+        _sharded_components("RiemannVisFine"),
+        rfi_backend=rfi_backend,
+    )
     updates: dict = {
-        "model": {"components": _sharded_components("RiemannVisFine"), "precision": "double"}
+        "model": {"components": components, "precision": "double"}
     }
-
-    from tabascal.config import yaml_load
-
-    if rfi_backend is not None:
-        rfi = dict(yaml_load(data_dir / "tab_target.yaml")["rfi"])
-        updates["rfi"] = {**rfi, "backend": rfi_backend}
 
     if save_rfi_per_sat:
 
         # The whole section, not just the new key: read_and_modify_yaml replaces
         # a top-level section rather than merging into it, and dropping
         # data_col/noise here would change what the run reads.
-        data = dict(yaml_load(data_dir / "tab_target.yaml").get("data", {}))
+        data = dict(template.get("data", {}))
         data["save_rfi_per_sat"] = True
         updates["data"] = data
 
@@ -969,6 +1018,11 @@ def test_pipeline_sharded_per_sat(
     _assert_per_sat_results(out_dir)
 
 
+#: Wall-clock limit for both ranks of a two-process run together. A run takes
+#: under ten seconds; the margin is for slow or loaded machines.
+_TWO_PROCESS_TIMEOUT_S = 120
+
+
 def _run_two_processes(cmd: list[str], work_dir: Path) -> list[tuple[str, str]]:
     """Run ``cmd`` as two coordinated jax.distributed ranks; return their output.
 
@@ -1000,18 +1054,61 @@ def _run_two_processes(cmd: list[str], work_dir: Path) -> list[tuple[str, str]]:
         "JAX_PLATFORMS": "cpu",
     })
 
-    procs = [
-        subprocess.Popen(
-            cmd,
-            env={**base_env, "RANK": str(rank)},
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            cwd=work_dir,
-        )
+    # Output goes to files, not pipes: waiting on one rank while the other's pipe
+    # goes unread would let that rank block on a full pipe, stalling both in the
+    # next collective -- indistinguishable from a real hang. Files also survive
+    # the kill below, so a timed-out run still shows how far each rank got.
+    log_paths = [
+        (work_dir / f"rank{rank}.stdout", work_dir / f"rank{rank}.stderr")
         for rank in (0, 1)
     ]
-    outs = [p.communicate(timeout=600) for p in procs]
+    procs = []
+    try:
+        for rank, (out_path, err_path) in enumerate(log_paths):
+            with open(out_path, "w") as out_f, open(err_path, "w") as err_f:
+                procs.append(
+                    subprocess.Popen(
+                        cmd,
+                        env={**base_env, "RANK": str(rank)},
+                        stdout=out_f,
+                        stderr=err_f,
+                        text=True,
+                        cwd=work_dir,
+                    )
+                )
+
+        deadline = time.monotonic() + _TWO_PROCESS_TIMEOUT_S
+        try:
+            for p in procs:
+                p.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        else:
+            timed_out = False
+    finally:
+        # Never leave ranks behind: one stuck in a collective waits forever and
+        # would outlive the test session.
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
+    outs = [(out_path.read_text(), err_path.read_text()) for out_path, err_path in log_paths]
+
+    if timed_out:
+        report = "\n".join(
+            f"--- rank {rank} stdout (tail):\n{out[-2000:]}\n"
+            f"--- rank {rank} stderr (tail):\n{err[-2000:]}"
+            for rank, (out, err) in enumerate(outs)
+        )
+        pytest.fail(
+            f"the two ranks did not finish within {_TWO_PROCESS_TIMEOUT_S}s (a run "
+            "normally takes seconds) and were killed. Most likely the ranks never "
+            "connected to each other: gloo binds to the address this machine's "
+            "hostname resolves to and waits without a timeout for its peers, so a "
+            "network change (VPN up or down, switching networks) mid-run hangs "
+            f"it. Check the network and rerun.\n{report}"
+        )
 
     for rank, (p, (out, err)) in enumerate(zip(procs, outs)):
         assert p.returncode == 0, f"rank {rank} failed:\nstdout:\n{out}\nstderr:\n{err}"

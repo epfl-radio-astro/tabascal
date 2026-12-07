@@ -13,9 +13,9 @@ tabsim, once per pytest session.
 
 The simulation (`tests/data/sim_target_8A.yaml`) observes three OneWeb
 satellites in low Earth orbit. Each case fits with the RFI amplitude in the real
-signal space (`rfi.signal_type: real` in `tests/data/tab_target.yaml`), except
-`RiemannVisFine-jax`, which keeps the complex one so both stay covered end to
-end. The orbit records each run is given (`--extra-orbit-dir`) are, by default,
+signal space (`signal_type: real` on the `rfi_signal` component in
+`tests/data/tab_target.yaml`), except `RiemannVisFine-jax`, which keeps the
+complex one so both stay covered end to end. The orbit records each run is given (`--extra-orbit-dir`) are, by default,
 the ones the simulation used (its `input_data/used_orbits.json`). The cases that
 fit the orbit (`NoDragOrbitFine`, `OrbitFine`) instead start from the
 previous day's TLEs in `tests/data/orbits`, which put the satellites 0.3-1.3 km

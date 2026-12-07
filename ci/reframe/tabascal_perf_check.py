@@ -2,6 +2,7 @@
 
 import os
 import re
+import shlex
 from pathlib import Path
 
 import reframe as rfm
@@ -62,6 +63,14 @@ class _TabascalPerfCheckBase(rfm.RunOnlyRegressionTest):
     # single-GPU series keep their historical names.
     gpu_mode = variable(str, value="single")
 
+    # Where the run's working directory -- the staged simulation it reads and
+    # the run directory it writes, both under that copy -- is created. The
+    # compute nodes' shared file system is at times slow enough to skew the
+    # timings, so it defaults to node-local memory. If the directory does not
+    # exist or is not writable (macOS, say), the stage directory is used.
+    # Override with e.g. `-S scratch_root=/tmp`.
+    scratch_root = variable(str, value="/dev/shm")
+
     valid_systems = ["daint:gpu", "generic:default"]
     valid_prog_environs = ["builtin"]
     time_limit = "30m"
@@ -81,7 +90,7 @@ class _TabascalPerfCheckBase(rfm.RunOnlyRegressionTest):
     _sim_config = "sim_target_196A.yaml"
 
     #: tabascal config of each variant, in ci/reframe/data. Each names its own
-    #: components and rfi.backend: rfi_vis:AnalyticVis has only the ffi backend,
+    #: components and backend: rfi_vis.AnalyticVis has only the ffi backend,
     #: and tab_target_riemann.yaml leaves RiemannVisFine on its default, ffi.
     _config_map = {
         "Analytic-196A": "tab_target_analytic.yaml",
@@ -132,10 +141,30 @@ class _TabascalPerfCheckBase(rfm.RunOnlyRegressionTest):
             (self.variant, self.precision), {}
         )
 
+    def workdir_cmds(self):
+        """Commands setting $workdir, preferring a fresh directory under scratch_root.
+
+        The directory is picked on the node the check runs on, so the fallback
+        applies there rather than where ReFrame was launched. A directory under
+        scratch_root is removed when the job script exits, whether the run
+        succeeded or not, since /dev/shm holds it in memory until the node is
+        rebooted; the stage directory fallback is left to ReFrame's own cleanup.
+        """
+        fallback = shlex.quote(os.path.join(self.stagedir, "workdir"))
+        template = shlex.quote(
+            os.path.join(self.scratch_root, "tabascal-reframe.XXXXXX")
+        )
+        return [
+            f"if workdir=$(mktemp -d {template} 2>/dev/null); then",
+            "  trap 'rm -rf \"$workdir\"' EXIT",
+            "else",
+            f"  workdir={fallback}",
+            "fi",
+            'echo "Working directory: $workdir"',
+        ]
+
     @run_before("run")
     def prepare_run(self):
-        workdir = os.path.join(self.stagedir, "workdir")
-
         self.prerun_cmds = ["set -e"]
 
         if self.current_partition.fullname == "daint:gpu":
@@ -145,12 +174,13 @@ class _TabascalPerfCheckBase(rfm.RunOnlyRegressionTest):
             ]
 
         self.prerun_cmds += self.gpu_setup_cmds()
+        self.prerun_cmds += self.workdir_cmds()
 
         self.prerun_cmds.append(
             f"python {_src_root}/ci/reframe/prepare_data.py"
             f" --sim-config {self._sim_config}"
             f" --tab-config {self._config_map[self.variant]}"
-            f" --workdir {workdir}"
+            ' --workdir "$workdir"'
             f" --src-root {_src_root}"
             f" --precision {self.precision}"
         )
@@ -160,13 +190,11 @@ class _TabascalPerfCheckBase(rfm.RunOnlyRegressionTest):
             f"{_src_root}/tabascal/scripts/run_tabascal.py",
             "run",
             "-c",
-            f"{workdir}/tab_target.yaml",
+            '"$workdir/tab_target.yaml"',
             "-n",
             "perf",
             "-od",
-            f"$(cat {workdir}/sim_dir.txt)",
-            "--extra-orbit-dir",
-            f"{_src_root}/tabascal/data/tles",
+            '"$(cat "$workdir/sim_dir.txt")"',
             "-t",
             "--skip-ms-write",
         ]
@@ -216,31 +244,26 @@ class TabascalPerfCheck(_TabascalPerfCheckBase):
 
     descr = "tabascal pipeline performance (single GPU)"
 
-    # Measured on Daint (JAX 0.6.0) from the perf job of PR 285 at df62657, one
-    # run per configuration, on the SKA-Low 196A simulation. The checks moved
-    # there from the 96A simulation and its single tab_target.yaml; the 96A
-    # references, and the record of why they moved, are in this file's git
-    # history. Tolerances are carried over from the 96A references.
     _reference_by_variant: dict = {
         ("Analytic-196A", "single"): {
             "daint:gpu": {
-                "total_runtime": (183.02, -0.25, 0.15, "s"),
-                "optimizer_runtime": (162.22, -0.20, 0.15, "s"),
-                "memory_usage": (5.834, -0.15, 0.15, "GB"),
+                "total_runtime": (179.06, -0.25, 0.15, "s"),
+                "optimizer_runtime": (158.47, -0.20, 0.15, "s"),
+                "memory_usage": (1.542, -0.15, 0.15, "GB"),
             },
         },
         ("Analytic-196A", "double"): {
             "daint:gpu": {
-                "total_runtime": (344.78, -0.25, 0.15, "s"),
-                "optimizer_runtime": (321.14, -0.20, 0.15, "s"),
-                "memory_usage": (9.863, -0.15, 0.15, "GB"),
+                "total_runtime": (337.44, -0.25, 0.15, "s"),
+                "optimizer_runtime": (315.52, -0.20, 0.15, "s"),
+                "memory_usage": (2.772, -0.15, 0.15, "GB"),
             },
         },
         ("Riemann-196A", "single"): {
             "daint:gpu": {
-                "total_runtime": (678.08, -0.25, 0.15, "s"),
-                "optimizer_runtime": (626.74, -0.20, 0.15, "s"),
-                "memory_usage": (41.719, -0.15, 0.15, "GB"),
+                "total_runtime": (673.76, -0.25, 0.15, "s"),
+                "optimizer_runtime": (623.15, -0.20, 0.15, "s"),
+                "memory_usage": (31.269, -0.15, 0.15, "GB"),
             },
         },
     }
@@ -296,23 +319,23 @@ class TabascalMultiGpuPerfCheck(_TabascalPerfCheckBase):
     _reference_by_variant: dict = {
         ("Analytic-196A", "single"): {
             "daint:gpu": {
-                "total_runtime": (79.37, -0.25, 0.15, "s"),
-                "optimizer_runtime": (54.27, -0.20, 0.15, "s"),
-                "memory_usage": (5.642, -0.15, 0.15, "GB"),
+                "total_runtime": (73.53, -0.25, 0.15, "s"),
+                "optimizer_runtime": (52.03, -0.20, 0.15, "s"),
+                "memory_usage": (1.168, -0.15, 0.15, "GB"),
             },
         },
         ("Analytic-196A", "double"): {
             "daint:gpu": {
-                "total_runtime": (127.22, -0.25, 0.15, "s"),
-                "optimizer_runtime": (99.76, -0.20, 0.15, "s"),
-                "memory_usage": (9.66, -0.15, 0.15, "GB"),
+                "total_runtime": (118.37, -0.25, 0.15, "s"),
+                "optimizer_runtime": (95.47, -0.20, 0.15, "s"),
+                "memory_usage": (1.94, -0.15, 0.15, "GB"),
             },
         },
         ("Riemann-196A", "single"): {
             "daint:gpu": {
-                "total_runtime": (366.6, -0.25, 0.15, "s"),
-                "optimizer_runtime": (312.1, -0.20, 0.15, "s"),
-                "memory_usage": (12.782, -0.15, 0.15, "GB"),
+                "total_runtime": (361.77, -0.25, 0.15, "s"),
+                "optimizer_runtime": (307.0, -0.20, 0.15, "s"),
+                "memory_usage": (8.341, -0.15, 0.15, "GB"),
             },
         },
     }
