@@ -801,7 +801,7 @@ class SatelliteGPConfig(StrictConfigModel):
     def _a_number_only(cls, value: Any) -> Any:
         if isinstance(value, str):
             raise ValueError(
-                f"std_jy: {value!r} measures the whole observation and has no reading "
+                f"{value!r} measures the whole observation and has no reading "
                 "for one satellite. Give a number, or leave the key out to take the "
                 "component's std_jy."
             )
