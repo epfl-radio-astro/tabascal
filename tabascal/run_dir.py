@@ -61,7 +61,7 @@ _DICT_COMPONENT_INPUT_FIELDS = {
     "point_sources": {},
     "norad_ids_path": {},
     "extra_orbit_dir": {"fingerprint_kind": "orbits"},
-    "init": {"non_path_literals": ("prior", "sample", "data", "zeros", "ones", "truth", "est", "matched-filter", "mf")},
+    "init": {"non_path_literals": ("prior", "sample", "data", "zeros", "ones", "truth", "est", "matched-filter", "matched-filter-antenna", "mf")},
 }
 
 #: Pre-component sectioned input locations, kept so run directories saved before
