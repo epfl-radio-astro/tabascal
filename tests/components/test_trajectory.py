@@ -1022,7 +1022,7 @@ class TestOrbitDeviationFine:
         from tabascal.schema import ConfigValidationError
 
         for bad in ({"std_m": [1.0, 2.0]}, {"std_m": -1.0}, {"amplitude": 1.0}, {"std_m": None},
-                    {"std_m": np.ones((1, 3))}):
+                    {"std_m": np.ones((1, 3))}, {"std_m": np.ma.array(1.0, mask=True)}):
             with pytest.raises(ConfigValidationError):
                 OrbitDeviationFine(bad)
         # One number is all three axes; half_duration is half the observation.
