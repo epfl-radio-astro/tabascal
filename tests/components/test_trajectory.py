@@ -1021,11 +1021,13 @@ class TestOrbitDeviationFine:
     def test_config_is_validated(self):
         from tabascal.schema import ConfigValidationError
 
-        for bad in ({"std_m": [1.0, 2.0]}, {"std_m": -1.0}, {"amplitude": 1.0}, {"std_m": None}):
+        for bad in ({"std_m": [1.0, 2.0]}, {"std_m": -1.0}, {"amplitude": 1.0}, {"std_m": None},
+                    {"std_m": np.ones((1, 3))}):
             with pytest.raises(ConfigValidationError):
                 OrbitDeviationFine(bad)
         # One number is all three axes; half_duration is half the observation.
         cfg = make_trajectory_config()
         comp = _deviation(cfg, std_m=5.0, corr_time_s="half_duration")
         assert comp.std == [5.0] * 3
+        assert _deviation(cfg, std_m=np.array(5.0)).std == [5.0] * 3
         assert comp.corr_time == [float(cfg.times[-1] - cfg.times[0]) / 2] * 3

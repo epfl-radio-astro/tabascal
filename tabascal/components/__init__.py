@@ -345,14 +345,16 @@ def _describe_missing(
 def _describe_stale(
     components: Sequence[Any],
     maker: int,
-    index: int,
+    index: Optional[int],
     key: str,
     source_indices: Optional[Sequence[int]] = None,
 ) -> str:
     """Say which component left ``key`` stale before ``components[index]`` reads it.
 
-    The suggestions are the in-tree producers of ``key`` that compute it from
-    the state, which is what recomputing it after ``maker`` means.
+    ``index`` is ``None`` when nothing in the list reads ``key`` but the model
+    records it at the end of the forward pass. The suggestions are the in-tree
+    producers of ``key`` that compute it from the state, which is what
+    recomputing it after ``maker`` means.
     """
     orig = lambda k: source_indices[k] if source_indices is not None else k
     recompute = [
@@ -363,9 +365,13 @@ def _describe_stale(
         " Add " + " or ".join(f"'{ref}'" for ref in recompute) + " to model.components."
         if recompute else ""
     )
+    reader = (
+        "The model records"
+        if index is None
+        else f"model.components[{orig(index)}] '{component_ref(components[index])}' reads"
+    )
     return (
-        f"model.components[{orig(index)}] '{component_ref(components[index])}' reads "
-        f"the model state key '{key}', which '{component_ref(components[maker])}' "
+        f"{reader} the model state key '{key}', which '{component_ref(components[maker])}' "
         f"(model.components[{orig(maker)}]) leaves stale, and nothing in "
         f"model.components computes it again.{instead}"
     )
@@ -504,7 +510,9 @@ def validate_component_order(
     component runs -- ``initial_state_keys`` plus the outputs of everything
     before it -- and raises :class:`ComponentOrderError` on the first component
     whose ``required_inputs`` are not all there, or that reads a key a component
-    before it ``invalidates`` with nothing in between writing it again. Runs on
+    before it ``invalidates`` with nothing in between writing it again. A key
+    still stale after the last component is refused too, since the model
+    records the final state. Runs on
     constructed components whether or not they have been set up, so the whole
     list is checked before any of it is traced; without it a missing or
     mis-ordered component surfaced only as a ``KeyError`` on a state key from
@@ -549,3 +557,9 @@ def validate_component_order(
         for key in component_outputs(comp):
             stale.pop(key, None)
         stale.update((key, index) for key in getattr(comp, "invalidates", ()))
+    # The model records the final state (rfi_phase among it), so a key still
+    # stale here would be recorded stale even when no component reads it.
+    for key, maker in stale.items():
+        raise ComponentOrderError(
+            _describe_stale(components, maker, None, key, source_indices)
+        )

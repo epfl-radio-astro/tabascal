@@ -1006,7 +1006,13 @@ RIC_AXES = ("radial", "in-track", "cross-track")
 
 def _check_per_ric_axis(value) -> Tuple[float, float, float]:
     """Three positive numbers, one per RIC axis, from a list of three or one number for all."""
+    if hasattr(value, "ndim") and value.ndim == 0:
+        value = value.item()
     if _is_plain_ordered_sequence(value):
+        if hasattr(value, "ndim") and value.ndim != 1:
+            raise ValueError(
+                f"takes a 1-D list of 3 entries or a single number; got {value!r}"
+            )
         items = value.tolist() if hasattr(value, "tolist") else list(value)
         if len(items) != 3:
             raise ValueError(

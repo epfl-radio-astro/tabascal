@@ -660,6 +660,10 @@ def test_a_phase_left_stale_by_an_orbit_deviation_is_refused():
         _sorted_refs(listed, precision="double")
     assert "model.components[0] 'rfi_vis.RiemannVisFine'" in str(exc.value)
     assert "Add 'trajectory.PhaseCalculationRFIFine'" in str(exc.value)
+    # Nothing reads it, but the model records rfi_phase.
+    unread = [r for r in listed if r != "rfi_vis.RiemannVisFine"]
+    with pytest.raises(ConfigValidationError, match="The model records the model state key 'rfi_phase'"):
+        _sorted_refs(unread, precision="double")
 
     refs = _sorted_refs(listed + ["trajectory.PhaseCalculationRFIFine"], precision="double")
     order = ["trajectory.FixedOrbitFine", "trajectory.OrbitDeviationFine",
