@@ -62,6 +62,11 @@ class Component(ABC):
     # in closed form, so no fine time grid is sized for them (read by rfi_grid).
     integrates_cells: bool = False
 
+    # State keys this component leaves stale without rewriting them, e.g. the
+    # RFI phase of positions it has moved. validate_component_order refuses a
+    # later reader of one unless something after this component writes it again.
+    invalidates: tuple = ()
+
     def __init__(self, config: Optional[Union[StrictConfigModel, Mapping[str, Any]]] = None):
         schema_cls = type(self).Config
         if config is None:
@@ -337,6 +342,41 @@ def _describe_missing(
     )
 
 
+def _describe_stale(
+    components: Sequence[Any],
+    maker: int,
+    index: Optional[int],
+    key: str,
+    source_indices: Optional[Sequence[int]] = None,
+) -> str:
+    """Say which component left ``key`` stale before ``components[index]`` reads it.
+
+    ``index`` is ``None`` when nothing in the list reads ``key`` but the model
+    records it at the end of the forward pass. The suggestions are the in-tree
+    producers of ``key`` that compute it from the state, which is what
+    recomputing it after ``maker`` means.
+    """
+    orig = lambda k: source_indices[k] if source_indices is not None else k
+    recompute = [
+        ref for ref, cls in in_tree_components().items()
+        if key in cls.output_shapes and cls.required_inputs and not cls.invalidates
+    ]
+    instead = (
+        " Add " + " or ".join(f"'{ref}'" for ref in recompute) + " to model.components."
+        if recompute else ""
+    )
+    reader = (
+        "The model records"
+        if index is None
+        else f"model.components[{orig(index)}] '{component_ref(components[index])}' reads"
+    )
+    return (
+        f"{reader} the model state key '{key}', which '{component_ref(components[maker])}' "
+        f"(model.components[{orig(maker)}]) leaves stale, and nothing in "
+        f"model.components computes it again.{instead}"
+    )
+
+
 #: The dimensions of the fine grid the Fine RFI components pass between them.
 _FINE_DIMS = ("n_freq_fine", "n_time_fine")
 
@@ -407,13 +447,15 @@ def dependency_order(classes: Sequence[type]) -> List[int]:
 
     The sort is stable: of the components free to run next, the one listed
     first does, so a list already in a valid order comes back as it was. A key
-    nothing writes is left for :func:`validate_component_order` to report.
+    nothing writes is left for :func:`validate_component_order` to report, and
+    so is a key read after a component that ``invalidates`` it.
     """
     import heapq
 
     classes = list(classes)
     reads = [set(getattr(cls, "required_inputs", {})) for cls in classes]
     writes = [set(getattr(cls, "output_shapes", {})) for cls in classes]
+    stales = [set(getattr(cls, "invalidates", ())) for cls in classes]
 
     after: List[set] = [set() for _ in classes]
     for i in range(len(classes)):
@@ -424,6 +466,12 @@ def dependency_order(classes: Sequence[type]) -> List[int]:
                 accumulates_j = key in reads[j]
                 accumulates_i = key in writes[i]
                 if not accumulates_j or not accumulates_i:
+                    after[i].add(j)
+            # A key another component leaves stale is read after it, so that
+            # validate_component_order sees the read and can ask for the key to
+            # be computed again rather than let the stale value through.
+            for j in range(len(classes)):
+                if j != i and key in stales[j]:
                     after[i].add(j)
 
     waiting_on = [len(deps) for deps in after]
@@ -461,10 +509,14 @@ def validate_component_order(
     Walks the list in order, tracking which state keys exist by the time each
     component runs -- ``initial_state_keys`` plus the outputs of everything
     before it -- and raises :class:`ComponentOrderError` on the first component
-    whose ``required_inputs`` are not all there. Runs on constructed components
-    whether or not they have been set up, so the whole list is checked before any
-    of it is traced; without it a missing or mis-ordered component surfaced only
-    as a ``KeyError`` on a state key from inside the JIT-ed forward pass.
+    whose ``required_inputs`` are not all there, or that reads a key a component
+    before it ``invalidates`` with nothing in between writing it again. A key
+    still stale after the last component is refused too, since the model
+    records the final state. Runs on
+    constructed components whether or not they have been set up, so the whole
+    list is checked before any of it is traced; without it a missing or
+    mis-ordered component surfaced only as a ``KeyError`` on a state key from
+    inside the JIT-ed forward pass.
 
     ``source_indices`` is for a list the caller put in dependency order:
     ``source_indices[i]`` is where ``components[i]`` was in the list as written.
@@ -475,6 +527,8 @@ def validate_component_order(
     initial = set(state)
     # The component that last wrote each key, beyond those the model supplies.
     written: Dict[str, int] = {}
+    # Keys a component left stale, and which one, until something writes them again.
+    stale: Dict[str, int] = {}
     for index, comp in enumerate(components):
         try:
             comp.validate_state(state)
@@ -483,6 +537,10 @@ def validate_component_order(
                 _describe_missing(exc, components, index, source_indices=source_indices)
             ) from None
         for key, shape in getattr(comp, "required_inputs", {}).items():
+            if key in stale:
+                raise ComponentOrderError(
+                    _describe_stale(components, stale[key], index, key, source_indices)
+                )
             if key in written:
                 _check_grid(
                     components,
@@ -495,4 +553,13 @@ def validate_component_order(
         state.update(dict.fromkeys(component_outputs(comp)))
         written.update(
             (key, index) for key in component_outputs(comp) if key not in initial
+        )
+        for key in component_outputs(comp):
+            stale.pop(key, None)
+        stale.update((key, index) for key in getattr(comp, "invalidates", ()))
+    # The model records the final state (rfi_phase among it), so a key still
+    # stale here would be recorded stale even when no component reads it.
+    for key, maker in stale.items():
+        raise ComponentOrderError(
+            _describe_stale(components, maker, None, key, source_indices)
         )

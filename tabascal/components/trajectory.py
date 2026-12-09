@@ -8,6 +8,12 @@ from tabascal.distributed import (
     sharding_enabled,
 )
 from tabascal.dist import standard_normal
+from tabascal.fft_gp import (
+    knee_from_corr_scale,
+    latent_to_signal,
+    latent_to_signal_init,
+    pow_spec_nd,
+)
 from tabascal.transform import affine_transform_full
 from tabascal.interferometry import (
     get_rfi_path_numpy,
@@ -17,12 +23,22 @@ from tabascal.interferometry import (
 )
 from tabascal.poly_interp import fine_offsets, fit_path
 from tabascal.components import Component, assert_attr_shape
-from tabascal.schema import PositiveInt, StrictInt, TrajectoryConfig
+from tabascal.schema import (
+    CutoffFloat,
+    FloatGe1,
+    PositiveFloat,
+    PositiveInt,
+    StrictConfigModel,
+    StrictInt,
+    TrajectoryConfig,
+    _check_positive_float,
+    _is_plain_ordered_sequence,
+)
 from tabascal.timing import measure_runtime
 from tabascal.time import JulianDate, apparent_radec_of_date, gast_deg, secs_to_days, skyfield_time, timescale
 
-from typing import Literal, Optional, Union
-from pydantic import Field, model_validator
+from typing import Annotated, Literal, Optional, Tuple, Union
+from pydantic import BeforeValidator, Field, model_validator
 
 import sgp4jax
 from sgp4jax import WGS72 as gravity
@@ -982,6 +998,267 @@ class OrbitFine(Component):
         assert_attr_shape(self, "L_rfi_orbit", (self.n_rfi, 7, 7))
         assert_attr_shape(self, "init_rfi_orbit", orbit_shape)
         assert_attr_shape(self, "init_rfi_orbit_base", orbit_shape)
+
+
+#: The RIC axes, in the order the per-axis options and the deviation carry them.
+RIC_AXES = ("radial", "in-track", "cross-track")
+
+
+def _check_per_ric_axis(value) -> Tuple[float, float, float]:
+    """Three positive numbers, one per RIC axis, from a list of three or one number for all."""
+    if _is_plain_ordered_sequence(value) and getattr(value, "ndim", 1) == 0:
+        value = value.item()
+    if _is_plain_ordered_sequence(value):
+        if hasattr(value, "ndim") and value.ndim != 1:
+            raise ValueError(
+                f"takes a 1-D list of 3 entries or a single number; got {value!r}"
+            )
+        items = value.tolist() if hasattr(value, "tolist") else list(value)
+        if len(items) != 3:
+            raise ValueError(
+                f"takes 3 entries, one per axis in the order {list(RIC_AXES)}, or a "
+                f"single number for all three; got {len(items)}: {value!r}"
+            )
+        return tuple(_check_positive_float(v) for v in items)
+    return (_check_positive_float(value),) * 3
+
+
+PerRICAxis = Annotated[Tuple[float, float, float], BeforeValidator(_check_per_ric_axis)]
+
+
+class OrbitDeviationFineConfig(StrictConfigModel):
+    """Configuration for :class:`OrbitDeviationFine`."""
+
+    std_m: PerRICAxis = Field(
+        default=(100.0, 1000.0, 300.0),
+        description=(
+            "Prior standard deviation of the offset on the (radial, in-track, "
+            "cross-track) axes, in metres, or one number for all three. The default is "
+            "the scale of a LEO TLE's error near its epoch, largest along the track."
+        ),
+    )
+    corr_time_s: Union[PerRICAxis, Literal["half_duration"]] = Field(
+        default="half_duration",
+        description=(
+            "Time, in seconds, over which the offset stays correlated, per RIC axis or "
+            "one number for all three: the knee of each axis's power spectrum. "
+            "'half_duration' uses half the observation."
+        ),
+    )
+    gamma: PositiveFloat = Field(
+        default=5.0,
+        description="Power-law roll-off exponent past the knee, shared by the three axes.",
+    )
+    cutoff: CutoffFloat = Field(
+        default=1e-6,
+        description=(
+            "Relative power below which a time mode is dropped from the latent grid; "
+            "the retained spectrum is re-normalised after the cut."
+        ),
+    )
+    time_pad_factor: FloatGe1 = Field(
+        default=2.0,
+        description="Zero-padding factor along the time axis of the Fourier domain (>= 1).",
+    )
+
+
+def ric_basis(rfi_xyz: Array, times: Array) -> Array:
+    """The radial, in-track and cross-track unit vectors along each satellite's path.
+
+    Parameters
+    ----------
+    rfi_xyz : Array (n_rfi, n_time, 3)
+        Positions in an inertial frame (GCRS), in metres.
+    times : Array (n_time,)
+        Their times, in seconds; at least two.
+
+    Returns
+    -------
+    Array (n_rfi, n_time, 3, 3)
+        The rotation from RIC to that frame: column ``j`` is the ``j``-th RIC axis,
+        so ``basis @ d_ric`` is the offset ``d_ric`` written in the frame.
+
+    The velocity is a central difference of the positions (one-sided at the ends),
+    since the fixed orbits output none. Radial is along ``r``, cross-track along
+    ``r x v`` and in-track ``c x r``, so only the orbital plane the difference spans
+    orients the basis, and the difference's error along the track turns no axis.
+    """
+    vel = jnp.gradient(rfi_xyz, times, axis=1)
+    r_hat = rfi_xyz / jnp.linalg.norm(rfi_xyz, axis=-1, keepdims=True)
+    h = jnp.cross(rfi_xyz, vel)
+    c_hat = h / jnp.linalg.norm(h, axis=-1, keepdims=True)
+    i_hat = jnp.cross(c_hat, r_hat)
+    return jnp.stack([r_hat, i_hat, c_hat], axis=-1)
+
+
+class OrbitDeviationFine(Component):
+    """A Gaussian-process offset of each satellite from the orbit before it, in its RIC frame.
+
+    The orbit components place each satellite on the path its orbit record
+    propagates to. Where that path is wrong by more than a fraction of a fringe,
+    the RFI phase is wrong with it, and only a complex amplitude can take up the
+    difference. This component moves each satellite off the upstream ``rfi_xyz``
+    by ``R(t) d(t)``: ``d`` is one real Gaussian process in time per satellite
+    per radial, in-track and cross-track axis, and ``R(t)`` the rotation from
+    that frame to the GCRS the positions are in (:func:`ric_basis`).
+
+    It runs between an orbit and the phase calculation, e.g.
+    ``trajectory.FixedOrbitFine`` -> ``trajectory.OrbitDeviationFine`` ->
+    ``trajectory.PhaseCalculationRFIFine``, which the dependency sort arranges
+    whatever order they are listed in. It composes with a learnable orbit
+    (``NoDragOrbitFine``, ``OrbitFine``) the same way: the gradient reaches the
+    orbit's elements through the base positions and the basis they set.
+
+    Each axis's prior is the same Fourier GP the RFI amplitude uses
+    (:mod:`tabascal.fft_gp`), in the real signal space: the data-grid time axis
+    padded by ``time_pad_factor`` and supersampled onto the fine grid, with the
+    spectrum normalised so the deviation has standard deviation ``std_m``
+    metres on that axis. The three axes share one latent grid, the modes the
+    shortest ``corr_time_s`` keeps, where a longer one gives the extra modes
+    less power. It starts at zero deviation, which reproduces the upstream
+    orbit exactly.
+
+    The upstream ``rfi_phase`` is stale once the satellites move, so the model
+    must also hold a phase calculation (see ``invalidates``).
+    """
+
+    requires_double = True
+    required_inputs = {"rfi_xyz": ("n_rfi", "n_time_fine", 3)}
+    output_shapes = {
+        "rfi_xyz": ("n_rfi", "n_time_fine", 3),
+        "rfi_orbit_dev": ("n_rfi", "n_time_fine", 3),
+    }
+    invalidates = ("rfi_phase",)
+
+    Config = OrbitDeviationFineConfig
+
+    parameter_shapes = {"rfi_orbit_dev_base": ("n_rfi", 3, "n_k_time_dev")}
+
+    def setup(self, config):
+        """All validation and error-prone operations here"""
+        self.require_double(config)
+        try:
+            self.std = list(self.config.std_m)
+            corr_time = self.config.corr_time_s
+            if corr_time == "half_duration":
+                extent = float(np.max(config.times) - np.min(config.times))
+                corr_time = ((extent if extent > 0.0 else float(config.int_time)) / 2,) * 3
+            self.corr_time = list(corr_time)
+            self.gamma = self.config.gamma
+            self.cutoff = self.config.cutoff
+            self.time_pad_factor = self.config.time_pad_factor
+
+            self.n_rfi = config.n_rfi
+            self.n_time = config.n_time
+            self.n_int_time = config.n_int_time
+            self.n_time_fine = config.n_time_fine
+            self.int_time = float(config.int_time)
+            if self.n_time_fine < 2:
+                raise ValueError(
+                    "the RIC basis needs a velocity, so at least two fine time samples; "
+                    f"got {self.n_time_fine}."
+                )
+            self.times_fine = jnp.asarray(config.times_fine)
+
+            self._compute_gp_params()
+            self._compute_init_params()
+            self._set_outputs()
+            self._validate_dimensions()
+
+        except Exception as e:
+            raise RuntimeError(f"{self.__class__.__name__} setup failed: {e}")
+
+    def _compute_gp_params(self):
+
+        # One latent grid for all three axes: the cut of the broadest spectrum,
+        # which with a shared gamma is the shortest correlation time's.
+        k0s = [float(knee_from_corr_scale(t)) for t in self.corr_time]
+        self.pk, self.ks, self.pads, self.ss_idxs = latent_to_signal_init(
+            [self.n_time],
+            [self.int_time],
+            [self.time_pad_factor],
+            [self.n_int_time],
+            1.0,
+            [max(k0s)],
+            [self.gamma],
+            self.cutoff,
+            signal_type="real",
+        )
+        # Each axis's own spectrum on that grid, normalised so the deviation's
+        # variance, sum(P) for Hartley coefficients, is std**2.
+        pk_axes = jnp.stack(
+            [pow_spec_nd(self.ks, 1.0, [k0], [self.gamma]) for k0 in k0s]
+        )
+        pk_axes = pk_axes / jnp.sum(pk_axes, axis=1, keepdims=True)
+        pk_axes = pk_axes * jnp.asarray(self.std)[:, None] ** 2
+        self.n_k_time_dev = pk_axes.shape[1]
+        self.sigma_rfi_orbit_dev = jnp.sqrt(pk_axes)  # (3, n_k_time_dev)
+
+        print("\nOrbit deviation specs")
+        print(f"std (m)        : {self.std}  ({', '.join(RIC_AXES)})")
+        print(f"corr_time (s)  : {self.corr_time}")
+        print(f"(gamma, cutoff): ({self.gamma}, {self.cutoff:.1e})")
+        print(f"n_k_time       : {self.n_k_time_dev}")
+
+    def _compute_init_params(self):
+        zeros = jnp.zeros((self.n_rfi, 3, self.n_k_time_dev))
+        self.init_params = {"rfi_orbit_dev": zeros}
+        self.init_params_base = {"rfi_orbit_dev_base": zeros}
+
+    def build_set_params(self):
+        shape = (self.n_rfi, 3, self.n_k_time_dev)
+
+        def set_params(params):
+            params["rfi_orbit_dev_base"] = standard_normal("rfi_orbit_dev_base", shape)
+            return params
+
+        return set_params
+
+    def build_constants(self):
+        return {
+            "sigma_rfi_orbit_dev": self.sigma_rfi_orbit_dev,
+            "times_fine": self.times_fine,
+        }
+
+    def build_forward(self):
+        """Return pure, JIT-compatible function"""
+        prefix = self.prefix
+        pads = self.pads
+        ss_idxs = self.ss_idxs
+
+        def to_signal(latent):
+            return latent_to_signal(latent, pads, ss_idxs, signal_type="real")
+
+        def forward(params, state, constants):
+            sigma = constants[f"{prefix}/sigma_rfi_orbit_dev"]
+            dev_k = sigma[None] * params["rfi_orbit_dev_base"]
+            # (n_rfi, 3, n_time_fine) -> (n_rfi, n_time_fine, 3)
+            dev_ric = jnp.swapaxes(vmap(vmap(to_signal))(dev_k), 1, 2)
+
+            base = state["rfi_xyz"]
+            basis = ric_basis(base, constants[f"{prefix}/times_fine"])
+            rfi_xyz = base + jnp.einsum("stij,stj->sti", basis, dev_ric)
+
+            return {**state, "rfi_xyz": rfi_xyz, "rfi_orbit_dev": dev_ric}
+
+        return forward
+
+    def _set_outputs(self):
+        self.state_outputs = {
+            "rfi_xyz": jnp.zeros((self.n_rfi, self.n_time_fine, 3)),
+            "rfi_orbit_dev": jnp.zeros((self.n_rfi, self.n_time_fine, 3)),
+        }
+
+    def _validate_dimensions(self):
+        """Ensure all setup operations completed successfully"""
+        assert_attr_shape(self, "sigma_rfi_orbit_dev", (3, self.n_k_time_dev))
+        n_out = latent_to_signal(
+            jnp.zeros((self.n_k_time_dev,)), self.pads, self.ss_idxs, signal_type="real"
+        ).shape
+        assert n_out == (self.n_time_fine,), (
+            f"The deviation lands on {n_out[0]} time samples, not the fine grid's "
+            f"{self.n_time_fine}."
+        )
 
 
 def tracked_radec(phase_centre: dict, times_jd: NDArray):
