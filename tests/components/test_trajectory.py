@@ -920,12 +920,11 @@ class TestSatelliteElevations:
 # OrbitDeviationFine
 # ---------------------------------------------------------------------------
 
-_DEV = {"std": [30.0, 200.0, 70.0], "corr_time": [40.0, 90.0, 60.0]}
+_DEV = {"std_m": [30.0, 200.0, 70.0], "corr_time_s": [40.0, 90.0, 60.0]}
 
 
 def _deviation(cfg, **dev):
-    cfg.args["orbit_deviation"] = {**_DEV, **dev}
-    comp = OrbitDeviationFine()
+    comp = OrbitDeviationFine({**_DEV, **dev})
     comp.setup(cfg)
     return comp
 
@@ -983,7 +982,7 @@ class TestOrbitDeviationFine:
         jac = jax.jacfwd(lambda b: forward({"rfi_orbit_dev_base": b}, state, constants)["rfi_orbit_dev"])(base)
         std = jnp.sqrt(jnp.sum(jac**2, axis=(3, 4, 5)))[0]  # (n_time_fine, 3)
         assert std.shape == (n_time * n_int_time, 3)
-        assert jnp.allclose(std, jnp.asarray(_DEV["std"]), rtol=1e-9)
+        assert jnp.allclose(std, jnp.asarray(_DEV["std_m"]), rtol=1e-9)
 
         with numpyro.handlers.seed(rng_seed=0):
             assert dev.build_set_params()({})["rfi_orbit_dev_base"].shape == base.shape
@@ -1020,15 +1019,13 @@ class TestOrbitDeviationFine:
             assert jnp.allclose(jnp.vdot(grads[name], step), fd, rtol=1e-4), name
 
     def test_config_is_validated(self):
+        from tabascal.schema import ConfigValidationError
+
+        for bad in ({"std_m": [1.0, 2.0]}, {"std_m": -1.0}, {"amplitude": 1.0}, {"std_m": None}):
+            with pytest.raises(ConfigValidationError):
+                OrbitDeviationFine(bad)
+        # One number is all three axes; half_duration is half the observation.
         cfg = make_trajectory_config()
-        with pytest.raises(RuntimeError, match="takes 3"):
-            _deviation(cfg, std=[1.0, 2.0])
-        with pytest.raises(RuntimeError, match="no key"):
-            _deviation(cfg, amplitude=1.0)
-        cfg.args["orbit_deviation"] = [("std", 1.0)]
-        with pytest.raises(RuntimeError, match="not a mapping"):
-            OrbitDeviationFine().setup(cfg)
-        # One number is all three axes; null corr_time is half the observation.
-        comp = _deviation(cfg, std=5.0, corr_time=None)
+        comp = _deviation(cfg, std_m=5.0, corr_time_s="half_duration")
         assert comp.std == [5.0] * 3
         assert comp.corr_time == [float(cfg.times[-1] - cfg.times[0]) / 2] * 3

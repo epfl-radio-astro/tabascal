@@ -293,7 +293,7 @@ For a TLE the line-1 epoch field is rewritten and the modulo-10 checksum
 recomputed; for an OMM the `EPOCH` field is moved. Nothing else on either record
 changes — same satellite, same elements, read at another instant.
 
-A run consumes the directory like any other: point `satellites.extra_orbit_dir`
+A run consumes the directory like any other: point `extra_orbit_dir` on the trajectory component
 at it (or pass `--extra-orbit-dir`), and each shifted record wins outright for
 its own NORAD id, ahead of the managed cache and SatChecker, under the default
 unlimited `extra_orbit_max_age_days`. The run log's per-satellite provenance line
@@ -302,7 +302,7 @@ actually propagated, so what was modelled can be read back afterwards.
 
 `tabascal search` writes the same records for every satellite it detects, into
 `<stem>_shifted_tles/` unless `--write-shifted-tle DIR` says otherwise, and the
-`satellites` config fragment it emits beside them already points
+`trajectory.FixedOrbit` component snippet it emits beside them already points
 `extra_orbit_dir` at that directory with `extra_orbit_max_age_days: null`.
 Merging the fragment into a config is then all a run needs to model the
 trajectories the search measured — see
@@ -405,7 +405,7 @@ Space-Track credentials or query Space-Track itself.
 
 ## When a record is not accurate enough
 
-A record's error grows with its age and is largest along the track. Where it is a fraction of a fringe on the longest baselines, a complex RFI amplitude absorbs the phase it costs. Beyond that the model needs the satellite moved. `tabascal light-curve --fit-offset` handles the case where the error is a pure along-track time offset (see [Records with a fitted time offset](#records-with-a-fitted-time-offset)). For a general offset, `trajectory:OrbitDeviationFine` fits each satellite's displacement from its orbit as a Gaussian process in time on the radial, in-track and cross-track axes. It goes after any orbit component and before `trajectory:PhaseCalculationRFIFine`, and its prior is set in the [`orbit_deviation`](config.md#orbit-deviation) section. The deviation is fitted as part of the run and is not written back to a record.
+A record's error grows with its age and is largest along the track. Where it is a fraction of a fringe on the longest baselines, a complex RFI amplitude absorbs the phase it costs. Beyond that the model needs the satellite moved. `tabascal light-curve --fit-offset` handles the case where the error is a pure along-track time offset (see [Records with a fitted time offset](#records-with-a-fitted-time-offset)). For a general offset, `trajectory.OrbitDeviationFine` fits each satellite's displacement from its orbit as a Gaussian process in time on the radial, in-track and cross-track axes. It runs after any orbit component and before `trajectory.PhaseCalculationRFIFine`, and its prior is set on the component itself (see [Orbit deviation](config.md#orbit-deviation)). The deviation is fitted as part of the run and is not written back to a record.
 
 ## Distributed runs
 

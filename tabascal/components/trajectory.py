@@ -9,12 +9,10 @@ from tabascal.distributed import (
 )
 from tabascal.dist import standard_normal
 from tabascal.fft_gp import (
-    _gp_cov_number,
     knee_from_corr_scale,
     latent_to_signal,
     latent_to_signal_init,
     pow_spec_nd,
-    validate_cutoff,
 )
 from tabascal.transform import affine_transform_full
 from tabascal.interferometry import (
@@ -25,8 +23,22 @@ from tabascal.interferometry import (
 )
 from tabascal.poly_interp import fine_offsets, fit_path
 from tabascal.components import Component, assert_attr_shape
+from tabascal.schema import (
+    CutoffFloat,
+    FloatGe1,
+    PositiveFloat,
+    PositiveInt,
+    StrictConfigModel,
+    StrictInt,
+    TrajectoryConfig,
+    _check_positive_float,
+    _is_plain_ordered_sequence,
+)
 from tabascal.timing import measure_runtime
 from tabascal.time import JulianDate, apparent_radec_of_date, gast_deg, secs_to_days, skyfield_time, timescale
+
+from typing import Annotated, Literal, Optional, Tuple, Union
+from pydantic import BeforeValidator, Field, model_validator
 
 import sgp4jax
 from sgp4jax import WGS72 as gravity
@@ -36,8 +48,6 @@ import jax.numpy as jnp
 from jax import vmap, Array
 import numpy as np
 from numpy.typing import NDArray
-from collections.abc import Mapping
-from typing import Dict, List
 
 from sgp4.api import WGS72, Satrec
 
@@ -250,7 +260,54 @@ class PhaseCalculationRFIFine(Component):
         }
 
 
+class FixedOrbitConfig(TrajectoryConfig):
+    """Configuration for :class:`FixedOrbit` (data-grid analytic RFI route)."""
+
+    path_order: StrictInt = Field(
+        default=3,
+        ge=0,
+        le=3,
+        description=(
+            "Degree of the polynomial in time through each cell's geometric delay, "
+            "from 0 to 3: the analytic kernel keeps the delay's derivatives up to the third."
+        ),
+    )
+    path_nodes: Union[PositiveInt, Literal["auto"]] = Field(
+        default="auto",
+        description=(
+            "Samples per cell the path polynomial is fitted through: odd, and at least "
+            "path_order + 1. 'auto' uses 4 * path_order + 1."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _check_path_nodes(self) -> "FixedOrbitConfig":
+        # path_order stops at 3 because the kernel keeps the delay's derivatives
+        # up to the third, so a higher degree would be fitted and then silently
+        # dropped. The default node count oversamples the degree several times
+        # over, which keeps the fit close to the least-squares one over the whole
+        # cell rather than an interpolation through the fewest points that fix a
+        # polynomial. The count must be odd: the nodes are laid out as
+        # fine_offsets lays out a cell, with the centre at index n // 2, so an
+        # even count leaves one more node before the centre than after it, and
+        # the fit runs out before the cell's end.
+        if self.path_nodes != "auto":
+            if self.path_nodes < self.path_order + 1 or self.path_nodes % 2 == 0:
+                raise ValueError(
+                    "path_nodes is how many samples per cell the path polynomial is "
+                    f"fitted through: an odd whole number of at least path_order + 1 = "
+                    f"{self.path_order + 1}, got {self.path_nodes!r}."
+                )
+        return self
+
+    @property
+    def effective_path_nodes(self) -> int:
+        return 4 * self.path_order + 1 if self.path_nodes == "auto" else self.path_nodes
+
+
 class FixedOrbitFine(Component):
+
+    Config = TrajectoryConfig
 
     required_inputs = {}  # No inputs needed
     output_shapes = {
@@ -376,10 +433,10 @@ class FixedOrbit(Component):
 
     - ``rfi_phase`` ``(n_rfi, n_ant, n_freq, n_time)``: the phase at the channel
       and cell centres, reduced to a turn.
-    - ``rfi_delay_poly_us`` ``(n_rfi, n_ant, n_time, rfi.path_order + 1)``: the
+    - ``rfi_delay_poly_us`` ``(n_rfi, n_ant, n_time, FixedOrbit.path_order + 1)``: the
       geometric delay in microseconds relative to the array mean and its first
-      ``rfi.path_order`` time derivatives at each cell centre, from a
-      least-squares polynomial through ``rfi.path_nodes`` nodes spanning the cell
+      ``FixedOrbit.path_order`` time derivatives at each cell centre, from a
+      least-squares polynomial through ``FixedOrbit.path_nodes`` nodes spanning the cell
       (:func:`tabascal.poly_interp.fit_path`). Relative, because a term common
       to every antenna cancels in a baseline's phase difference, and what
       remains is small enough for float32 to carry across a cell -- the
@@ -393,7 +450,7 @@ class FixedOrbit(Component):
 
     The fine grid is never resolved, and nothing here reads its size. A
     degree-``path_order`` series about a cell's centre is settled by a handful of
-    samples spanning that cell, so the path is propagated at ``rfi.path_nodes``
+    samples spanning that cell, so the path is propagated at ``FixedOrbit.path_nodes``
     nodes per cell. The fine-grid count climbs steeply with the array's extent --
     37, 59, 174, 1065 and 6570 samples per cell at 64, 128, 256, 384 and 512
     SKA-Low stations -- and the range calculation it feeds is ``(n_rfi, n_ant,
@@ -401,6 +458,8 @@ class FixedOrbit(Component):
     coefficients per cell. ``rfi_xyz`` is therefore the source position at each
     cell centre rather than at each fine sample.
     """
+
+    Config = FixedOrbitConfig
 
     required_inputs = {}
     output_shapes = {
@@ -426,39 +485,8 @@ class FixedOrbit(Component):
             self.int_time = float(config.int_time)
             self.times_jd = JulianDate(config.times_jd)
 
-            # The kernel keeps the delay's derivatives up to the third, so a
-            # higher degree would be fitted and then silently dropped.
-            order = config.args["rfi"].get("path_order", 3)
-            if isinstance(order, bool) or not isinstance(order, int) or not 0 <= order <= 3:
-                raise ValueError(
-                    "rfi.path_order is the degree of the polynomial in time through "
-                    "each cell's path: a whole number from 0 to 3, the most the "
-                    f"analytic kernel integrates, got {order!r}."
-                )
-            self.path_order = order
-
-            # Nodes per cell for that fit. The default oversamples the degree
-            # several times over, which keeps the fit close to the least-squares
-            # one over the whole cell rather than an interpolation through the
-            # fewest points that fix a polynomial. The count must be odd: the
-            # nodes are laid out as fine_offsets lays out a cell, with the centre
-            # at index n // 2, so an even count leaves one more node before the
-            # centre than after it, and the fit runs out before the cell's end.
-            nodes = config.args["rfi"].get("path_nodes", None)
-            if nodes is None:  # the base config carries the key as null
-                nodes = 4 * order + 1
-            if (
-                isinstance(nodes, bool)
-                or not isinstance(nodes, int)
-                or nodes < order + 1
-                or nodes % 2 == 0
-            ):
-                raise ValueError(
-                    "rfi.path_nodes is how many samples per cell the path polynomial is "
-                    f"fitted through: an odd whole number of at least rfi.path_order + 1 = "
-                    f"{order + 1}, got {nodes!r}."
-                )
-            self.n_path_nodes = nodes
+            self.path_order = self.config.path_order
+            self.n_path_nodes = self.config.effective_path_nodes
 
             self._compute_rfi_path()
             self._set_outputs()
@@ -598,6 +626,7 @@ def _gcrf_positions_split(sats, whole, fraction):
 
 class NoDragOrbitFine(Component):
 
+    Config = TrajectoryConfig
     requires_double = True
     required_inputs = {}  # No inputs needed
     output_shapes = {
@@ -780,6 +809,7 @@ class NoDragOrbitFine(Component):
 
 class OrbitFine(Component):
 
+    Config = TrajectoryConfig
     requires_double = True
     required_inputs = {}  # No inputs needed
     output_shapes = {
@@ -970,77 +1000,60 @@ class OrbitFine(Component):
         assert_attr_shape(self, "init_rfi_orbit_base", orbit_shape)
 
 
-#: Keys of the ``orbit_deviation`` config section, which trajectory:OrbitDeviationFine reads.
-_ORBIT_DEVIATION_KEYS = ("std", "corr_time", "gamma", "cutoff", "time_pad_factor")
-
-#: The RIC axes, in the order the per-axis config entries and the deviation carry them.
+#: The RIC axes, in the order the per-axis options and the deviation carry them.
 RIC_AXES = ("radial", "in-track", "cross-track")
 
-#: Default prior width of the deviation on each RIC axis, in metres: the scale of a
-#: LEO TLE's error near its epoch, largest along the track.
-_ORBIT_DEVIATION_STD = [100.0, 1000.0, 300.0]
 
-
-def _per_ric_axis(value, where: str) -> List[float]:
+def _check_per_ric_axis(value) -> Tuple[float, float, float]:
     """Three positive numbers, one per RIC axis, from a list of three or one number for all."""
-    if isinstance(value, (list, tuple)):
-        if len(value) != 3:
+    if _is_plain_ordered_sequence(value):
+        items = value.tolist() if hasattr(value, "tolist") else list(value)
+        if len(items) != 3:
             raise ValueError(
-                f"{where} has {len(value)} entries; it takes 3, one per axis in the "
-                f"order {list(RIC_AXES)}, or a single number for all three."
+                f"takes 3 entries, one per axis in the order {list(RIC_AXES)}, or a "
+                f"single number for all three; got {len(items)}: {value!r}"
             )
-        return [_gp_cov_number(v, where) for v in value]
-    return [_gp_cov_number(value, where)] * 3
+        return tuple(_check_positive_float(v) for v in items)
+    return (_check_positive_float(value),) * 3
 
 
-def orbit_deviation_config_validation(dev_config, times: NDArray, int_time: float) -> Dict:
-    """Validate the ``orbit_deviation`` section and fill in what its nulls mean.
+PerRICAxis = Annotated[Tuple[float, float, float], BeforeValidator(_check_per_ric_axis)]
 
-    A null ``std``, ``gamma``, ``cutoff`` or ``time_pad_factor`` is the base
-    configuration's value; ``corr_time: null`` is half the observed extent, as
-    ``rfi.gp_cov.corr_time: null`` is.
-    """
-    if dev_config is None:
-        dev_config = {}
-    if not isinstance(dev_config, Mapping):
-        raise ValueError(
-            f"Config parameter (orbit_deviation: {dev_config!r}) is not a mapping. "
-            f"It takes {list(_ORBIT_DEVIATION_KEYS)}."
-        )
-    dev_config = dict(dev_config)
-    unknown = sorted(set(dev_config) - set(_ORBIT_DEVIATION_KEYS), key=repr)
-    if unknown:
-        raise ValueError(
-            f"orbit_deviation has no key(s) {unknown}. It takes {list(_ORBIT_DEVIATION_KEYS)}."
-        )
 
-    std = dev_config.get("std")
-    std = _ORBIT_DEVIATION_STD if std is None else std
-    std = _per_ric_axis(std, "orbit_deviation.std")
+class OrbitDeviationFineConfig(StrictConfigModel):
+    """Configuration for :class:`OrbitDeviationFine`."""
 
-    corr_time = dev_config.get("corr_time")
-    if corr_time is None:
-        extent = float(np.max(times) - np.min(times))
-        corr_time = (extent if extent > 0.0 else float(int_time)) / 2
-    corr_time = _per_ric_axis(corr_time, "orbit_deviation.corr_time")
-
-    gamma = dev_config.get("gamma")
-    gamma = 5.0 if gamma is None else _gp_cov_number(gamma, "orbit_deviation.gamma")
-
-    pad = dev_config.get("time_pad_factor")
-    pad = 2.0 if pad is None else _gp_cov_number(pad, "orbit_deviation.time_pad_factor")
-    if pad < 1.0:
-        raise ValueError(
-            f"Config parameter (orbit_deviation.time_pad_factor: {pad!r}) must be at least 1."
-        )
-
-    return {
-        "std": std,
-        "corr_time": corr_time,
-        "gamma": gamma,
-        "cutoff": validate_cutoff(dev_config.get("cutoff"), "orbit_deviation.cutoff", 1e-6),
-        "time_pad_factor": pad,
-    }
+    std_m: PerRICAxis = Field(
+        default=(100.0, 1000.0, 300.0),
+        description=(
+            "Prior standard deviation of the offset on the (radial, in-track, "
+            "cross-track) axes, in metres, or one number for all three. The default is "
+            "the scale of a LEO TLE's error near its epoch, largest along the track."
+        ),
+    )
+    corr_time_s: Union[PerRICAxis, Literal["half_duration"]] = Field(
+        default="half_duration",
+        description=(
+            "Time, in seconds, over which the offset stays correlated, per RIC axis or "
+            "one number for all three: the knee of each axis's power spectrum. "
+            "'half_duration' uses half the observation."
+        ),
+    )
+    gamma: PositiveFloat = Field(
+        default=5.0,
+        description="Power-law roll-off exponent past the knee, shared by the three axes.",
+    )
+    cutoff: CutoffFloat = Field(
+        default=1e-6,
+        description=(
+            "Relative power below which a time mode is dropped from the latent grid; "
+            "the retained spectrum is re-normalised after the cut."
+        ),
+    )
+    time_pad_factor: FloatGe1 = Field(
+        default=2.0,
+        description="Zero-padding factor along the time axis of the Fourier domain (>= 1).",
+    )
 
 
 def ric_basis(rfi_xyz: Array, times: Array) -> Array:
@@ -1083,23 +1096,24 @@ class OrbitDeviationFine(Component):
     per radial, in-track and cross-track axis, and ``R(t)`` the rotation from
     that frame to the GCRS the positions are in (:func:`ric_basis`).
 
-    It sits between an orbit and the phase calculation, e.g.
-    ``trajectory:FixedOrbitFine`` -> ``trajectory:OrbitDeviationFine`` ->
-    ``trajectory:PhaseCalculationRFIFine``, and composes with a learnable orbit
+    It runs between an orbit and the phase calculation, e.g.
+    ``trajectory.FixedOrbitFine`` -> ``trajectory.OrbitDeviationFine`` ->
+    ``trajectory.PhaseCalculationRFIFine``, which the dependency sort arranges
+    whatever order they are listed in. It composes with a learnable orbit
     (``NoDragOrbitFine``, ``OrbitFine``) the same way: the gradient reaches the
     orbit's elements through the base positions and the basis they set.
 
     Each axis's prior is the same Fourier GP the RFI amplitude uses
     (:mod:`tabascal.fft_gp`), in the real signal space: the data-grid time axis
-    padded by ``orbit_deviation.time_pad_factor`` and supersampled onto the fine
-    grid, with the spectrum normalised so the deviation has standard deviation
-    ``orbit_deviation.std`` metres on that axis. The three axes share one latent
-    grid, the modes the shortest ``corr_time`` keeps, where a longer one gives
-    the extra modes less power. It starts at zero
-    deviation, which reproduces the upstream orbit exactly.
+    padded by ``time_pad_factor`` and supersampled onto the fine grid, with the
+    spectrum normalised so the deviation has standard deviation ``std_m``
+    metres on that axis. The three axes share one latent grid, the modes the
+    shortest ``corr_time_s`` keeps, where a longer one gives the extra modes
+    less power. It starts at zero deviation, which reproduces the upstream
+    orbit exactly.
 
-    The upstream ``rfi_phase`` is stale once the satellites move, so a phase
-    calculation must follow (see ``invalidates``).
+    The upstream ``rfi_phase`` is stale once the satellites move, so the model
+    must also hold a phase calculation (see ``invalidates``).
     """
 
     requires_double = True
@@ -1110,20 +1124,23 @@ class OrbitDeviationFine(Component):
     }
     invalidates = ("rfi_phase",)
 
+    Config = OrbitDeviationFineConfig
+
     parameter_shapes = {"rfi_orbit_dev_base": ("n_rfi", 3, "n_k_time_dev")}
 
     def setup(self, config):
         """All validation and error-prone operations here"""
         self.require_double(config)
         try:
-            dev = orbit_deviation_config_validation(
-                config.args.get("orbit_deviation"), config.times, config.int_time
-            )
-            self.std = dev["std"]
-            self.corr_time = dev["corr_time"]
-            self.gamma = dev["gamma"]
-            self.cutoff = dev["cutoff"]
-            self.time_pad_factor = dev["time_pad_factor"]
+            self.std = list(self.config.std_m)
+            corr_time = self.config.corr_time_s
+            if corr_time == "half_duration":
+                extent = float(np.max(config.times) - np.min(config.times))
+                corr_time = ((extent if extent > 0.0 else float(config.int_time)) / 2,) * 3
+            self.corr_time = list(corr_time)
+            self.gamma = self.config.gamma
+            self.cutoff = self.config.cutoff
+            self.time_pad_factor = self.config.time_pad_factor
 
             self.n_rfi = config.n_rfi
             self.n_time = config.n_time
@@ -1381,8 +1398,8 @@ def _require_tles(tles_df, norad_ids) -> None:
             f"TLEs could not be resolved for {len(missing)} of {len(requested)} "
             f"requested satellites: NORAD IDs {missing}. TABASCAL does not "
             f"subtract an incomplete satellite model: supply their TLEs via "
-            f"--extra-orbit-dir, relax satellites.remote_max_age_days "
-            f"deliberately, or remove these IDs from satellites.norad_ids."
+            f"--extra-orbit-dir, relax remote_max_age_days on the trajectory "
+            f"component deliberately, or remove these IDs from its norad_ids."
         )
 
 

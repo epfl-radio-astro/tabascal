@@ -45,3 +45,49 @@ def test_simulation_key_refuses_inputs_resolved_against_the_working_directory(tm
     config.write_text("rfi_sources:\n  stationary:\n    geo_path: locations.loc\n")
     with pytest.raises(ValueError, match="working directory"):
         prepare_data.compute_sha256(config)
+
+
+def test_the_simulation_directory_is_found_by_its_configs_prefix(tmp_path):
+    config = tmp_path / "sim_target.yaml"
+    config.write_text("output:\n  path: ./data\n  prefix: ska_low\n")
+    assert prepare_data.simulation_prefix(config) == "ska_low_obs_"
+
+
+def test_the_run_config_keeps_the_templates_settings_and_finds_its_inputs(tmp_path):
+    """Only the settings given are replaced; inputs beside the template are made absolute.
+
+    The run starts in ReFrame's stage directory, where tabascal would look for a
+    relative input, so one left relative would not be found.
+    """
+    (tmp_path / "ids.txt").write_text("45399\n")
+    template = tmp_path / "tab_target.yaml"
+    template.write_text(
+        "model:\n"
+        "  precision: single\n"
+        "  components:\n"
+        "    - trajectory.FixedOrbit:\n"
+        "        norad_ids_path: ids.txt\n"
+        "    - rfi_signal.ComplexRFIVarAnt\n"
+        "    - rfi_vis.AnalyticVis\n"
+        "    - gains.ConstGains:\n"
+        "        init: prior\n"
+        "opt:\n  max_iter: 500\n  epsilon: 1e-3\n"
+    )
+
+    config = prepare_data.prepare_config(template)
+    assert config["model"]["precision"] == "single"
+    assert config["opt"] == {"max_iter": 500, "epsilon": 1e-3}
+    assert config["model"]["components"][0]["trajectory.FixedOrbit"]["norad_ids_path"] == str(
+        (tmp_path / "ids.txt").resolve()
+    )
+    assert config["model"]["components"][3]["gains.ConstGains"]["init"] == "prior"
+
+    config = prepare_data.prepare_config(
+        template, components=["rfi_vis.RiemannVisFine"], precision="double",
+        rfi_backend="jax", max_iter=3,
+    )
+    assert config["model"] == {
+        "precision": "double",
+        "components": [{"rfi_vis.RiemannVisFine": {"backend": "jax"}}],
+    }
+    assert config["opt"]["max_iter"] == 3
