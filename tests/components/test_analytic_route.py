@@ -541,7 +541,7 @@ class TestDataGridDeviation:
         dev = OrbitDeviation({"std_m": std, "corr_time_s": [40.0, 90.0, 60.0], "time_pad_factor": pad})
         dev.setup(cfg)
         base, t = circular_nodes(cfg, n_nodes, n_rfi=2)
-        forward, constants = dev.build_forward(), make_constants(dev)
+        forward, constants = jax.jit(dev.build_forward()), make_constants(dev)
         zero = forward(dev.init_params_base, {"rfi_xyz_nodes": base}, constants)
         assert jnp.array_equal(zero["rfi_xyz_nodes"], base) and not jnp.any(zero["rfi_orbit_dev"])
 
@@ -589,8 +589,17 @@ class TestDataGridDeviation:
             return jnp.sum((run({**params, "rfi_orbit_dev_base": x})["vis_rfi"] * jnp.conj(w_vis)).real)
 
         for loss, h, rtol in ((phase, 1e-4, 1e-4), (vis, 0.3, 2e-3)):
+            loss = jax.jit(loss)
             fd = (loss(x0 + h * direction) - loss(x0 - h * direction)) / (2 * h)
             np.testing.assert_allclose(jnp.vdot(jax.grad(loss)(x0), direction), fd, rtol=rtol)
+
+    def test_one_cell_of_one_node_is_refused(self):
+        cfg = make_config(n_time=1)
+        dev = OrbitDeviation({})
+        dev.setup(cfg)
+        base, _ = circular_nodes(cfg, 1)
+        with pytest.raises(ValueError, match="path_nodes: 3"):
+            dev.build_forward()(dev.init_params_base, {"rfi_xyz_nodes": base}, make_constants(dev))
 
     def test_config(self):
         for bad in ({"std_m": [1.0, 2.0]}, {"std_m": -1.0}, {"amplitude": 1.0}, {"std_m": None}):

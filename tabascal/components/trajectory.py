@@ -45,6 +45,7 @@ import sgp4jax
 from sgp4jax import WGS72 as gravity
 from sgp4jax._sgp4init import sgp4init
 
+import jax
 import jax.numpy as jnp
 from jax import vmap, Array
 import numpy as np
@@ -1198,9 +1199,17 @@ class OrbitDeviation(Component):
         def forward(params, state, constants):
             base = state["rfi_xyz_nodes"]
             n_rfi, _, n_nodes, _ = base.shape
+            if n_time * n_nodes < 2:
+                raise ValueError(
+                    "OrbitDeviation's RIC basis needs a velocity, so at least two "
+                    f"positions, but the orbit has {n_time} cell of {n_nodes} node: "
+                    "give trajectory.FixedOrbit and trajectory.PhaseCalculationRFI "
+                    "path_nodes: 3."
+                )
             # The node count is the orbit's option, static here: the pads and
-            # node times onto it are formed while tracing.
-            _, _, pads, ss_idxs = gp_init(n_nodes)
+            # node times onto it are formed while tracing, on concrete values.
+            with jax.ensure_compile_time_eval():
+                _, _, pads, ss_idxs = gp_init(n_nodes)
             node_times = (times[:, None] + fine_offsets(n_nodes, int_time)[None, :]).ravel()
 
             def to_signal(latent):
