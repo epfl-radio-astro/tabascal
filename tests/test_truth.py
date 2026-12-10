@@ -166,6 +166,17 @@ def test_print_truth_metrics_dynamic(tmp_path, capsys):
     assert "Gains" not in out
 
 
+def test_print_truth_metrics_zero_truth_has_no_signal_ratio(tmp_path, capsys):
+    """An RFI-free simulation's RFI truth is zero: report the error, not error / 0."""
+    tc = _tab_config(_write_sim_zarr(tmp_path / "sim.zarr", vis_ast=True, vis_rfi=False))
+    zeros = jnp.zeros((N_BL, N_FREQ, N_TIME), dtype=complex)
+    pred = {"vis_rfi": (zeros + 1.0)[None]}
+    print_truth_metrics(pred, {"vis_rfi": zeros}, tc, "init")
+    rfi_rows = [ln for ln in capsys.readouterr().out.splitlines() if "RMSE" in ln or "bias" in ln]
+    assert len(rfi_rows) == 2
+    assert all("/noise" in ln and "/signal" not in ln for ln in rfi_rows)
+
+
 def test_effective_sample_size_tracks_correlation():
     """N_eff deflates from N as the residual becomes more correlated.
 

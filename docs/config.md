@@ -55,6 +55,15 @@ Each component declares the state keys it reads and the keys it writes. A compon
 
 A model takes **at most one** orbit `trajectory.*`, one `rfi_signal.*`, one `rfi_vis.*` and one `gains.*` component. A second of any of them does not combine with the first: a second RFI signal replaces `rfi_A`, leaving the first one's parameters fitting nothing; a second RFI visibility component adds the RFI into `vis_rfi` again; a second gain replaces `vis_obs`. So each setting of the RFI grid (`n_int_freq`, `time_int_factor`, the RFI pad factors) is given in exactly one place. Astronomical visibility components are the exception: `ast_vis.GPVisAst` and `ast_vis.DiscreteSkyVis` both add into `vis_ast`, and are meant to be combined.
 
+None of the RFI components is required. A model that lists no `trajectory.*`, `rfi_signal.*` or `rfi_vis.*` component fits no RFI: `vis_rfi` is zero, the results carry an all-zero `rfi_vis`, and no satellite is looked up. The gains are optional in the same way, and a model with no `gains.*` component runs as if `gains.UnitaryGains` were listed. The smallest model is therefore a sky term on its own:
+
+```yaml
+model:
+  components:
+    - ast_vis.GPVisAst:
+        std_jy: 1.5
+```
+
 ### Precision
 
 TABASCAL runs in **single precision (fp32) by default**. It is set in the same

@@ -244,6 +244,9 @@ def _run_pipeline(
     )
 
     bundled_tle_dir = str(_res_files("tabascal").joinpath("data/tles"))
+    # The run refuses orbit options a model with no trajectory cannot use.
+    has_trajectory = any(c.startswith("trajectory.") for c in t_config.components)
+    orbit_args = ["--extra-orbit-dir", bundled_tle_dir] if has_trajectory else []
 
     result = subprocess.run(
         [
@@ -256,8 +259,7 @@ def _run_pipeline(
             "pipe",
             "-od",
             str(input_src_dir),
-            "--extra-orbit-dir",
-            bundled_tle_dir,
+            *orbit_args,
         ],
         capture_output=True,
         text=True,
@@ -641,7 +643,27 @@ ast_signal_configs = []
 # Astronomical visibility components — upstream fixed to FixedOrbitFine
 # ---------------------------------------------------------------------------
 
-ast_vis_configs = []
+ast_vis_configs = [
+    pytest.param(
+        PipelineTestConfig(
+            "sim_target_8A.yaml",
+            ["ast_vis.GPVisAst"],
+            # A model with no RFI and no gains component, fitted to AST_DATA: the
+            # simulation's sky and noise alone, which is what such a model
+            # describes. The gains reference holds the model to unit gains.
+            #   precision/arch | chi2
+            #   double  ARM    | 0.9767240597
+            #   single  ARM    | 0.9767242670
+            chi2_ref=0.976724059707919,
+            config_overrides={"data": {"data_col": "AST_DATA", "noise_jy": None}},
+            metrics_ref={
+                "ast": {"NRMSE(noise)": (0.14, 0.165), "bias_significance": (0.0, 3.5)},
+                "gains": {"RMSE": (0.0, 1e-6)},
+            },
+        ),
+        id="GPVisAst-alone",
+    ),
+]
 
 
 # ---------------------------------------------------------------------------
