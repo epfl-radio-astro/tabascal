@@ -66,6 +66,11 @@ class Component(ABC):
     # RFI phase of positions it has moved. validate_component_order refuses a
     # later reader of one unless something after this component writes it again.
     invalidates: tuple = ()
+    #: Refs (``"module.Class"``) of components this one must run before when both
+    #: are in the model, for two that rewrite the same state key in ways that do
+    #: not commute -- which the read/write declarations cannot tell apart from
+    #: accumulators that do.
+    runs_before: tuple = ()
 
     def __init__(self, config: Optional[Union[StrictConfigModel, Mapping[str, Any]]] = None):
         schema_cls = type(self).Config
@@ -115,6 +120,17 @@ class Component(ABC):
         in constants as "_c/<ClassName>/array_name" by Model.__init__.
         """
         return {}
+
+    def refine_init(self, init_params: Dict[str, Any], loss: Callable) -> Dict[str, Any]:
+        """Refine the initial parameters against the data before the fit (optional).
+
+        Called by ``Model`` once every component is set up, with the whole
+        model's initial parameters and ``loss(params)``, the jitted negative log
+        posterior of the observed data. Returns the parameters to start from.
+        Only components that override it are called, so a model without one
+        compiles no extra loss.
+        """
+        return init_params
 
     def build_set_params(self) -> Callable:
         """Build parameter sampling function (optional)"""
@@ -447,7 +463,8 @@ def dependency_order(classes: Sequence[type]) -> List[int]:
     without reading it. One that also writes the key it reads accumulates into
     it (``GPVisAst`` and ``DiscreteSkyVis`` add into ``vis_ast``), and is not
     ordered against the others that do; one that only reads it runs after all
-    of them, as the gains run after every sky and RFI term.
+    of them, as the gains run after every sky and RFI term. A component runs
+    after any that name it in ``runs_before``.
 
     The sort is stable: of the components free to run next, the one listed
     first does, so a list already in a valid order comes back as it was. A key
@@ -477,6 +494,13 @@ def dependency_order(classes: Sequence[type]) -> List[int]:
             for j in range(len(classes)):
                 if j != i and key in stales[j]:
                     after[i].add(j)
+
+    refs = [component_ref(cls) for cls in classes]
+    for i, cls in enumerate(classes):
+        for ref in getattr(cls, "runs_before", ()):
+            for j in range(len(classes)):
+                if j != i and refs[j] == ref:
+                    after[j].add(i)
 
     waiting_on = [len(deps) for deps in after]
     unblocks: List[List[int]] = [[] for _ in classes]
@@ -527,6 +551,18 @@ def validate_component_order(
     Messages then cite those positions and, since the order is not the user's
     to fix, do not ask for a component to be moved or added "before" another.
     """
+    # A component listed after one it must run before (its ``runs_before``). A
+    # sorted list never has one; a list handed to Model as written can.
+    refs = [component_ref(comp) for comp in components]
+    for later, comp in enumerate(components):
+        for earlier in range(later):
+            if refs[earlier] in getattr(comp, "runs_before", ()):
+                where = source_indices or range(len(components))
+                raise ComponentOrderError(
+                    f"model.components[{where[later]}] ({refs[later]}) must run before "
+                    f"model.components[{where[earlier]}] ({refs[earlier]}): both rewrite the "
+                    "same state and do not commute. List it first."
+                )
     state = dict.fromkeys(initial_state_keys)
     initial = set(state)
     # The component that last wrote each key, beyond those the model supplies.
