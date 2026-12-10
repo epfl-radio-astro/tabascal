@@ -19,14 +19,14 @@ from .components.test_analytic_route import _build_comp, make_config
 N_ANT, N_RFI, N_FREQ, N_TIME, N_K = 4, 2, 2, 6, 9
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def double():
     with jax.enable_x64(True):
         yield
 
 
 @pytest.fixture(params=[(N_K, 1.0), (3, 1e-4)], ids=["more-modes-than-times", "fewer-modes-high-snr"])
-def problem(request):
+def problem(request, double):
     """Data, flags, noise and a sky prior on the analytic-route mock's baselines."""
     N_K, noise_scale = request.param
     rng = np.random.default_rng(0)

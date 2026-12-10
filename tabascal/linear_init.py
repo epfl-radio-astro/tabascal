@@ -281,14 +281,20 @@ def _rfi_light_curves(tab_config, components, sig, sky, others):
         tables, av.options, mask,
     )
     n_f, n_t = kernel.n_f, kernel.n_t
+
+    def check(n_v, modes):
+        if n_v > _MAX_UNKNOWNS:
+            raise ValueError(
+                f"rfi_signal.init: {LINEAR} would solve a dense system in {n_v} unknowns "
+                f"({n_s} sources, {modes}, {n_t} times); the limit is {_MAX_UNKNOWNS}."
+            )
+
+    # Refused before either prior is built: each is dense in its own axis.
+    check(n_s * n_t, "at least 1 frequency mode")
     Bf = prior_sqrt(n_f, float(sig.chan_width), sig.corr_freq, sig._gammas[0], _FREQ_CUT)
-    Bt = prior_sqrt(n_t, float(sig.int_time), sig.corr_time, sig._gammas[1])
     n_v = n_s * Bf.shape[1] * n_t
-    if n_v > _MAX_UNKNOWNS:
-        raise ValueError(
-            f"rfi_signal.init: {LINEAR} would solve a dense system in {n_v} unknowns "
-            f"({n_s} sources, {Bf.shape[1]} frequency modes, {n_t} times); the limit is {_MAX_UNKNOWNS}."
-        )
+    check(n_v, f"{Bf.shape[1]} frequency modes")
+    Bt = prior_sqrt(n_t, float(sig.int_time), sig.corr_time, sig._gammas[1])
     resid, flags, noise = _data(tab_config, e0, E1, mean, others)
     # The template coefficients and their weighted copy, the sky's K and Q and
     # the solve between them, and one cell time of the sky's share.
