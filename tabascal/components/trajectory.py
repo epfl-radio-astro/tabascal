@@ -1245,6 +1245,191 @@ class OrbitDeviation(Component):
         }
 
 
+def get_satellite_states(records: list, times_jd, dt_s: float = 0.05) -> Tuple[NDArray, NDArray]:
+    """GCRS positions (m) and velocities (m/s) of satellites at *times_jd*.
+
+    The velocity is the central difference of the positions over ``+-dt_s``
+    rather than Skyfield's own, which differs from the derivative of its GCRS
+    position by ~1e-6 relative -- enough to leave a centimetre in a Hermite
+    path between knots 10 s apart."""
+    times_jd = JulianDate(times_jd)
+    step = secs_to_days(np.array([-dt_s, 0.0, dt_s]))
+    jd3 = (times_jd[:, None] + step[None, :]).ravel()
+    pos = np.asarray(get_satellite_positions(records, jd3)).reshape(len(records), -1, 3, 3)
+    vel = (pos[:, :, 2] - pos[:, :, 0]) / (2 * dt_s)
+    return pos[:, :, 1], vel
+
+
+def hermite_path(t: Array, t0: float, h: float, pos: Array, vel: Array) -> Array:
+    """Cubic Hermite interpolation of one satellite's path at times ``t``.
+
+    ``pos`` and ``vel`` ``(n_knots, 3)`` are the position and velocity at knots
+    ``t0 + k h``. Differentiable in ``t``; outside the knots the end cubic is
+    extended."""
+    n_knots = pos.shape[0]
+    s = (t - t0) / h
+    i = jnp.clip(jnp.floor(s).astype(jnp.int32), 0, n_knots - 2)
+    u = (s - i)[..., None]
+    h00 = (1 + 2 * u) * (1 - u) ** 2
+    h10 = u * (1 - u) ** 2
+    h01 = u**2 * (3 - 2 * u)
+    h11 = u**2 * (u - 1)
+    return h00 * pos[i] + h10 * h * vel[i] + h01 * pos[i + 1] + h11 * h * vel[i + 1]
+
+
+class OrbitTimeOffsetConfig(StrictConfigModel):
+    """Configuration for :class:`OrbitTimeOffset`."""
+
+    std_s: PositiveFloat = Field(
+        default=5.0,
+        description="Prior standard deviation of each satellite's time offset along its orbit, in seconds.",
+    )
+    rate_std_s_per_hour: Optional[PositiveFloat] = Field(
+        default=None,
+        description=(
+            "Prior standard deviation of a linear drift of the offset, in seconds per hour "
+            "about the observation's middle. null fits a constant offset only."
+        ),
+    )
+    max_offset_s: PositiveFloat = Field(
+        default=60.0,
+        description=(
+            "How far past the observation, in seconds, the path is tabulated for the "
+            "offset to reach. Beyond it the end cubic is extended."
+        ),
+    )
+    knot_spacing_s: PositiveFloat = Field(
+        default=10.0,
+        description="Spacing of the tabulated positions and velocities, in seconds.",
+    )
+
+
+class OrbitTimeOffset(Component):
+    """Moves each satellite along its own orbit by a fitted time offset, on the data grid.
+
+    An orbit record's error grows mostly along the track: the satellite is early
+    or late on nearly the right orbit. Over an observation that is close to one
+    time offset ``tau`` per satellite, optionally drifting linearly. This
+    component replaces the upstream ``rfi_xyz_nodes`` ``x(t)`` with
+    ``x(t) + p(t + tau) - p(t)``, where ``p`` is the record's path, tabulated at
+    setup (positions and velocities from Skyfield every ``knot_spacing_s``) and
+    interpolated by cubic Hermite in JAX, so ``tau`` carries a gradient. At zero
+    offset the positions are unchanged exactly. Adding the difference rather
+    than replacing the positions lets it compose with :class:`OrbitDeviation`.
+
+    It runs between ``trajectory.FixedOrbit`` and ``trajectory.PhaseCalculationRFI``.
+    """
+
+    requires_double = True
+    required_inputs = {"rfi_xyz_nodes": ("n_rfi", "n_time", "n_path_nodes", 3)}
+    output_shapes = {
+        "rfi_xyz_nodes": ("n_rfi", "n_time", "n_path_nodes", 3),
+        "rfi_xyz": ("n_rfi", "n_time", 3),
+        "rfi_time_offset_s": ("n_rfi",),
+    }
+    invalidates = ("rfi_phase", "rfi_delay_poly_us")
+
+    Config = OrbitTimeOffsetConfig
+
+    parameter_shapes = {"rfi_time_offset_base": ("n_rfi",)}
+
+    def setup(self, config):
+        self.require_double(config)
+        try:
+            self.std = float(self.config.std_s)
+            rate = self.config.rate_std_s_per_hour
+            self.rate_std = None if rate is None else float(rate) / 3600.0  # s per s
+            self.parameter_shapes = {"rfi_time_offset_base": ("n_rfi",)}
+            if self.rate_std is not None:
+                self.parameter_shapes["rfi_time_rate_base"] = ("n_rfi",)
+
+            self.n_rfi = config.n_rfi
+            self.n_time = config.n_time
+            self.int_time = float(config.int_time)
+            times = np.asarray(config.times, dtype=np.float64)
+            self.times = times - times[0]
+            self.t_mid = 0.5 * (self.times[0] + self.times[-1])
+
+            h = float(self.config.knot_spacing_s)
+            reach = float(self.config.max_offset_s) + self.int_time
+            n_knots = int(np.ceil((self.times[-1] + 2 * reach) / h)) + 1
+            self.knot_t0 = -reach
+            self.knot_h = h
+            knot_secs = self.knot_t0 + h * np.arange(n_knots)
+            times_jd = JulianDate(config.times_jd)
+            knots_jd = (times_jd[:1][:, None] + secs_to_days(knot_secs)[None, :]).ravel()
+            pos, vel = get_satellite_states(config.orbit_records, knots_jd)
+            self.knot_pos = jnp.asarray(pos)  # (n_rfi, n_knots, 3)
+            self.knot_vel = jnp.asarray(vel)
+
+            zeros = jnp.zeros((self.n_rfi,))
+            self.init_params = {"rfi_time_offset": zeros}
+            self.init_params_base = {"rfi_time_offset_base": zeros}
+            if self.rate_std is not None:
+                self.init_params["rfi_time_rate"] = zeros
+                self.init_params_base["rfi_time_rate_base"] = zeros
+
+            print("\nOrbit time offset specs")
+            print(f"std (s)          : {self.std}")
+            print(f"rate std (s/h)   : {rate}")
+            print(f"knots            : {n_knots} every {h} s")
+
+            self.state_outputs = {
+                "rfi_xyz_nodes": jnp.zeros((self.n_rfi, self.n_time, 1, 3)),
+                "rfi_xyz": jnp.zeros((self.n_rfi, self.n_time, 3)),
+                "rfi_time_offset_s": zeros,
+            }
+        except Exception as e:
+            raise RuntimeError(f"{self.__class__.__name__} setup failed: {e}")
+
+    def build_set_params(self):
+        n_rfi, has_rate = self.n_rfi, self.rate_std is not None
+
+        def set_params(params):
+            params["rfi_time_offset_base"] = standard_normal("rfi_time_offset_base", (n_rfi,))
+            if has_rate:
+                params["rfi_time_rate_base"] = standard_normal("rfi_time_rate_base", (n_rfi,))
+            return params
+
+        return set_params
+
+    def build_constants(self):
+        return {"knot_pos": self.knot_pos, "knot_vel": self.knot_vel}
+
+    def build_forward(self):
+        prefix = self.prefix
+        times, int_time, t_mid = self.times, self.int_time, self.t_mid
+        std, rate_std = self.std, self.rate_std
+        t0, h = self.knot_t0, self.knot_h
+
+        def forward(params, state, constants):
+            base = state["rfi_xyz_nodes"]
+            n_rfi, n_time, n_nodes, _ = base.shape
+            node_t = jnp.asarray(times[:, None] + fine_offsets(n_nodes, int_time)[None, :])
+            tau = std * params["rfi_time_offset_base"]  # (n_rfi,)
+            shift = tau[:, None, None] * jnp.ones_like(node_t)[None]
+            if rate_std is not None:
+                rate = rate_std * params["rfi_time_rate_base"]
+                shift = shift + rate[:, None, None] * (node_t - t_mid)[None]
+
+            def one(sh, pos, vel):
+                # One evaluation of both, so equal times round equally and a
+                # zero offset leaves the positions exactly as they were.
+                both = hermite_path(jnp.stack([node_t + sh, node_t]), t0, h, pos, vel)
+                return both[0] - both[1]
+
+            delta = vmap(one)(shift, constants[f"{prefix}/knot_pos"], constants[f"{prefix}/knot_vel"])
+            moved = base + delta
+            return {
+                **state,
+                "rfi_xyz_nodes": moved,
+                "rfi_xyz": moved[:, :, n_nodes // 2],
+                "rfi_time_offset_s": tau,
+            }
+
+        return forward
+
+
 class PhaseCalculationRFIConfig(PathFitConfig):
     """Configuration for :class:`PhaseCalculationRFI`."""
 

@@ -120,9 +120,9 @@ def process_count() -> int:
 RFI_AXIS_NAMES = frozenset({
     # latent params (optimized)
     "rfi_k_r_base", "rfi_k_i_base",
-    "rfi_orbit_base", "rfi_orbit_dev_base",
+    "rfi_orbit_base", "rfi_orbit_dev_base", "rfi_time_offset_base", "rfi_time_rate_base",
     # state buffers
-    "rfi_A", "rfi_phase", "rfi_xyz", "elements", "rfi_orbit_dev",
+    "rfi_A", "rfi_phase", "rfi_xyz", "elements", "rfi_orbit_dev", "rfi_time_offset_s",
     # (n_rfi, n_time, n_path_nodes, 3) source positions at the data-grid
     # route's path-fit nodes
     "rfi_xyz_nodes",

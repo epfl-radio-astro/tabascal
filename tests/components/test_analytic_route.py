@@ -22,7 +22,9 @@ from tabascal.components.trajectory import (
     FixedOrbit,
     FixedOrbitFine,
     OrbitDeviation,
+    OrbitTimeOffset,
     PhaseCalculationRFI,
+    get_satellite_positions,
     ric_basis,
 )
 from tabascal.interferometry import calculate_rfi_vis_blocked
@@ -609,6 +611,42 @@ class TestDataGridDeviation:
         dev = OrbitDeviation({})
         dev.setup(make_config())
         assert dev.corr_time == [20.0] * 3  # half of the 40 s between the first and last cells
+
+
+@pytest.mark.requires_double
+class TestOrbitTimeOffset:
+
+    @pytest.mark.parametrize("rate", [None, 30.0])
+    def test_moves_each_satellite_along_its_own_orbit(self, rate):
+        """Zero is the orbit exactly; otherwise each node is the record's position at
+        t + tau (+ drift), to the Hermite path's sub-millimetre accuracy, with a gradient."""
+        cfg = make_config(n_rfi=2, n_time=4)
+        orbit = trajectory_state(FixedOrbit, cfg)
+        base = orbit["rfi_xyz_nodes"]
+        n_nodes = base.shape[2]
+        off = OrbitTimeOffset({"std_s": 4.0, "rate_std_s_per_hour": rate, "max_offset_s": 20.0})
+        off.setup(cfg)
+        forward, constants = jax.jit(off.build_forward()), make_constants(off)
+        zero = forward(off.init_params_base, {"rfi_xyz_nodes": base}, constants)
+        assert jnp.array_equal(zero["rfi_xyz_nodes"], base)
+
+        params = {k: jnp.array([1.7, -2.3]) for k in off.init_params_base}
+        out = forward(params, {"rfi_xyz_nodes": base}, constants)
+        node_t = (cfg.times[:, None] + fine_offsets(n_nodes, cfg.int_time)).ravel()
+        for s in range(2):
+            shift = 4.0 * params["rfi_time_offset_base"][s]
+            if rate is not None:
+                shift = shift + rate / 3600 * params["rfi_time_rate_base"][s] * (node_t - node_t.mean())
+            want = get_satellite_positions(cfg.orbit_records[s:s + 1], cfg.times_jd[0] + (node_t + shift) / 86400.0)[0]
+            np.testing.assert_allclose(out["rfi_xyz_nodes"][s].reshape(-1, 3), want, atol=1e-3)
+        np.testing.assert_allclose(out["rfi_time_offset_s"], 4.0 * params["rfi_time_offset_base"])
+
+        def path(tau_base):
+            return jnp.sum(forward({**params, "rfi_time_offset_base": tau_base}, {"rfi_xyz_nodes": base}, constants)["rfi_xyz"])
+
+        x, d, h = params["rfi_time_offset_base"], jnp.array([0.6, -0.8]), 1e-4
+        fd = (path(x + h * d) - path(x - h * d)) / (2 * h)
+        np.testing.assert_allclose(jnp.vdot(jax.grad(path)(x), d), fd, rtol=1e-6)
 
 
 class TestDataGridDeviationOrder:
