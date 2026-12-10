@@ -42,6 +42,8 @@ one is refused when the model is assembled, naming the key and both grids.
 | | `rfi_xyz_nodes` | `(n_rfi, n_time, path_nodes, 3)` |
 | | `rfi_phase` | `(n_rfi, n_ant, n_freq, n_time)` |
 | | `rfi_delay_poly_us` | `(n_rfi, n_ant, n_time, path_order + 1)` |
+| `trajectory.OrbitTimeOffset` | `rfi_xyz_nodes`, `rfi_xyz` (moved) | as above |
+| | `rfi_time_offset_s` | `(n_rfi,)` |
 | `trajectory.OrbitDeviation` | `rfi_xyz_nodes`, `rfi_xyz` (moved) | as above |
 | | `rfi_orbit_dev` | `(n_rfi, n_time, 3)` |
 | `trajectory.PhaseCalculationRFI` | `rfi_phase`, `rfi_delay_poly_us` | as above |
@@ -114,6 +116,59 @@ same node count as the orbit's (the defaults do). Both need
 options are those of the fine-grid deviation; see
 [the configuration reference](config.md#orbit-deviation).
 
+## Orbit time offset
+
+An orbit record's error grows mostly along the track: away from its epoch the
+satellite is early or late on nearly the right orbit, by a few seconds after a
+couple of weeks. `trajectory.OrbitTimeOffset` fits that as one time offset per
+satellite, so the positions become `x(t) + p(t + tau) - p(t)`, where `p` is the
+record's own path. The path is tabulated when the model is built (Skyfield
+positions and velocities every `knot_spacing_s`) and interpolated by cubic
+Hermite in JAX, so `tau` carries a gradient; at `tau = 0` the positions are
+unchanged exactly. `rate_std_s_per_hour` adds a linear drift of the offset.
+
+Along the track a GPS satellite moves ~4 km/s and a LEO one ~7 km/s, so an
+offset of a few seconds is thousands of fringes on a long baseline, and a
+gradient fit started at zero finds it only by luck. So by default (`init: scan`)
+each satellite's offset first goes to the minimum of the model's loss over
+`+-scan_range_s` in steps of `scan_step_s`, one satellite at a time with the
+others held, sweeping `scan_passes` times; the second pass corrects a satellite
+a stronger neighbour masked on the first. A satellite moves only where the loss
+strictly improves, so one whose signal is still zero stays at zero. The scan
+runs once, after the starting values are formed and before `opt.init_jitter`,
+and costs `scan_passes * (2 * scan_range_s / scan_step_s + 1)` loss evaluations
+per satellite (322 at the defaults). It uses the model's own starting
+parameters, so it works best with an RFI amplitude that already sees the
+satellite, such as `init: matched-filter` on the RFI signal.
+
+The offset takes up the along-track error; what remains of a stale record
+(radial and cross-track error, and the part of the along-track error a constant
+offset does not fit) is left to `OrbitDeviation`, which goes after it:
+
+```yaml
+model:
+  precision: double
+  components:
+    - trajectory.FixedOrbit:
+        norad_ids: [20452, 38833, 45854]
+    - trajectory.OrbitTimeOffset:
+        std_s: 5
+    - trajectory.OrbitDeviation:
+        std_m: [1000, 30000, 10000]
+    - trajectory.PhaseCalculationRFI
+    - rfi_signal.ComplexRFIVarAnt:
+        signal_type: real
+        init: matched-filter
+    - rfi_vis.AnalyticVis
+    - ast_vis.GPVisAst
+    - gains.UnitaryGains
+```
+
+The two do not commute -- `OrbitDeviation` builds its radial, in-track and
+cross-track frame from the path it is given -- so the offset is sorted ahead of
+the deviation, and a list handed to the model in the other order is refused.
+The options are in [the configuration reference](config.md#orbit-time-offset).
+
 ## Options
 
 Configure `path_order` and `path_nodes` on `trajectory.FixedOrbit` (and the
@@ -128,8 +183,9 @@ integral to ~1e-5.
 ## Limits
 
 - No fitted orbital elements on this grid: `NoDragOrbit` and `Orbit` exist only
-  as `*Fine`. The trajectory can be fitted as an offset from `FixedOrbit`
-  (see [Orbit deviation](#orbit-deviation)).
+  as `*Fine`. The trajectory can be fitted as a time offset along `FixedOrbit`'s
+  path and an offset from it (see [Orbit time offset](#orbit-time-offset) and
+  [Orbit deviation](#orbit-deviation)).
 - Each `(a1, a2)` baseline may appear once (reversed pairs and autocorrelations
   are fine).
 
