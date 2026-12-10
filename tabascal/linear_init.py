@@ -10,7 +10,8 @@ channels collapse onto the time axis, and
 with ``W_t = sum_c w[c, t]``, ``b_t = sum_c w[c, t] conj(e0[c]) r[c, t]``,
 ``w = unflagged / noise^2`` and ``r`` the data less the prior mean and the RFI.
 That is ``GPVisAst.init: linear-solve``: the sky given the other components'
-initial visibilities.
+initial visibilities. With fewer modes than times the modes' own normal
+equations are solved instead, to the same answer.
 
 ``rfi_signal.init: linear-solve`` fits the RFI first, with the sky integrated
 out. The RFI visibility is ``H(A_p, A_q)``, sesquilinear in the two antennas'
@@ -44,8 +45,9 @@ LINEAR = "linear-solve"
 
 #: What one block of baselines may hold in its largest array, in bytes.
 _BLOCK_BYTES = 256 * 1024**2
-#: The intensity system is dense in this many unknowns squared.
-_MAX_UNKNOWNS = 8192
+#: The intensity system is dense in this many unknowns squared, and its
+#: assembly holds the stencil width times that.
+_MAX_UNKNOWNS = 4096
 #: Frequency modes of the intensity prior below this fraction of the first are dropped.
 _FREQ_CUT = 1e-6
 
@@ -66,11 +68,30 @@ def _sky_Q(w, sigma2, E1):
 
 @jax.jit
 def sky_modes(resid, flags, noise, sigma2, e0, E1):
-    """MAP sky modes about the prior mean, ``(n_bl, n_k_time)``, given ``resid``."""
+    """MAP sky modes about the prior mean, ``(n_bl, n_k_time)``, given ``resid``.
+
+    Solved in whichever of the two spaces is smaller: the modes' own normal
+    equations, or the time axis (``modes = sigma^2 conj(E1) alpha``,
+    ``(I + W K) alpha = b``). Neither forms a difference of large terms, so a
+    sky far above the noise keeps its digits.
+    """
     w = jnp.where(flags, 0.0, 1.0 / noise**2)
+    W = w.sum(1)
     b = _collapse(w, e0, jnp.where(flags, 0.0, resid))
-    alpha = b - w.sum(1) * jnp.einsum("btu,bu->bt", _sky_Q(w, sigma2, E1), b)
+    n_k, n_t = E1.shape
+    if n_k <= n_t:
+        sigma = jnp.sqrt(sigma2)
+        N = (jnp.conj(E1)[None] * W[:, None, :]) @ E1.T
+        N = sigma[:, :, None] * N * sigma[:, None, :] + jnp.eye(n_k)[None]
+        return sigma * jnp.linalg.solve(N, (sigma * (b @ jnp.conj(E1).T))[..., None])[..., 0]
+    K = (E1.T[None] * sigma2[:, None, :]) @ jnp.conj(E1)
+    alpha = jnp.linalg.solve(jnp.eye(n_t)[None] + W[:, :, None] * K, b[..., None])[..., 0]
     return sigma2 * (alpha @ jnp.conj(E1).T)
+
+
+def _sky_bytes(n_t, n_k):
+    """What :func:`sky_modes` holds per baseline: the system and its factor."""
+    return 16 * (3 * min(n_t, n_k) ** 2 + n_t * n_k)
 
 
 class Kernel:
@@ -218,12 +239,11 @@ def _sky(tab_config, components):
     return ast, E0[0], E1, sigma2, mean
 
 
-def _data(tab_config, e0, E1, mean, vis_rfi=None):
-    vis = np.asarray(tab_config.vis_obs, np.complex128)
+def _data(tab_config, e0, E1, mean, others):
+    """The data less the sky's prior mean and the ``others``' visibilities."""
+    vis = np.asarray(tab_config.vis_obs, np.complex128) - np.asarray(others, np.complex128)
     if np.any(mean):
         vis = vis - np.asarray(e0)[None, :, None] * (mean @ np.asarray(E1))[:, None, :]
-    if vis_rfi is not None:
-        vis = vis - np.asarray(vis_rfi, np.complex128)
     noise = np.broadcast_to(
         np.asarray(broadcast_to_vis(np.asarray(tab_config.noise, np.float64), vis.shape)), vis.shape
     )
@@ -234,7 +254,7 @@ def _block(n_bl, per_baseline):
     return int(max(1, min(n_bl, _BLOCK_BYTES // per_baseline)))
 
 
-def _rfi_light_curves(tab_config, components, sig, sky):
+def _rfi_light_curves(tab_config, components, sig, sky, others):
     from ri_kernels.jax_api import RFIAnalyticVisOp
 
     _, e0, E1, sigma2, mean = sky
@@ -269,8 +289,11 @@ def _rfi_light_curves(tab_config, components, sig, sky):
             f"rfi_signal.init: {LINEAR} would solve a dense system in {n_v} unknowns "
             f"({n_s} sources, {Bf.shape[1]} frequency modes, {n_t} times); the limit is {_MAX_UNKNOWNS}."
         )
-    resid, flags, noise = _data(tab_config, e0, E1, mean)
-    per_baseline = 16 * max(n_f * n_t * n_s * kernel.width, n_t * sigma2.shape[1])
+    resid, flags, noise = _data(tab_config, e0, E1, mean, others)
+    # The template coefficients and their weighted copy, the sky's K and Q and
+    # the solve between them, and one cell time of the sky's share.
+    n_a = n_s * kernel.width
+    per_baseline = 16 * (2 * n_f * n_t * n_a + n_t * sigma2.shape[1] + 3 * n_t**2 + 2 * n_t * n_a * Bf.shape[1])
     S = intensity(resid, flags, noise, sigma2, e0, E1, kernel, Bf, Bt,
                   float(np.max(sig.rfi_std)), _block(len(resid), per_baseline))
 
@@ -281,44 +304,50 @@ def _rfi_light_curves(tab_config, components, sig, sky):
     return np.maximum(S.real, 0.0)
 
 
-def _init_rfi_vis(components):
-    """``vis_rfi`` at the components' initial parameters, or None with no RFI."""
-    if not any("vis_rfi" in c.output_shapes for c in components):
-        return None
+def _is_rfi(comp):
+    return any(key == "vis_rfi" or key.startswith("rfi_") for key in comp.output_shapes)
+
+
+def _init_vis(components, skip):
+    """The visibilities of every component not in ``skip``, at its initial parameters."""
     params = {k: v for c in components for k, v in c.init_params_base.items()}
     constants = {f"{c.prefix}/{k}": v for c in components for k, v in c.build_constants().items()}
     state = {k: v for c in components for k, v in c.state_outputs.items()}
     for comp in components:
-        if not {"vis_ast", "vis_obs"} & set(comp.output_shapes):
+        if comp not in skip and "vis_obs" not in comp.output_shapes:
             state = comp.build_forward()(params, state, constants)
-    return state["vis_rfi"]
+    return np.asarray(state.get("vis_ast", 0.0)) + np.asarray(state.get("vis_rfi", 0.0))
 
 
 def apply_linear_init(tab_config, components):
     """Give every component that asked for ``init: linear-solve`` its start.
 
     Called once all components are set up: the RFI solve needs the sky's prior,
-    and the sky's needs the RFI's initial visibilities.
+    and the sky's needs every other component's initial visibilities.
     """
     wanting = [c for c in components if _wants(c)]
     if not wanting:
         return
+    if jax.process_count() > 1:
+        raise ValueError(f"init: {LINEAR} runs in a single process; this run has {jax.process_count()}.")
 
     with jax.enable_x64(True):
         sky = _sky(tab_config, components)
     ast = sky[0]
 
     for sig in (c for c in wanting if c is not ast):
+        # Any other sky component is fixed while the RFI is fitted.
+        others = _init_vis(components, skip=[ast] + [c for c in components if _is_rfi(c)])
         with jax.enable_x64(True):
-            curves = _rfi_light_curves(tab_config, components, sig, sky)
+            curves = _rfi_light_curves(tab_config, components, sig, sky, others)
         sig.set_init_from_light_curves(curves)
 
     if ast in wanting:
-        vis_rfi = _init_rfi_vis(components)
+        others = _init_vis(components, skip=[ast])
         with jax.enable_x64(True):
             _, e0, E1, sigma2, mean = sky
-            resid, flags, noise = _data(tab_config, e0, E1, mean, vis_rfi)
-            block = _block(len(resid), 16 * resid.shape[2] * sigma2.shape[1])
+            resid, flags, noise = _data(tab_config, e0, E1, mean, others)
+            block = _block(len(resid), _sky_bytes(resid.shape[2], sigma2.shape[1]))
             modes = np.concatenate([
                 np.asarray(sky_modes(*(jnp.asarray(x[bl]) for x in (resid, flags, noise, sigma2)), e0, E1))
                 for bl in _blocks(len(resid), block)
