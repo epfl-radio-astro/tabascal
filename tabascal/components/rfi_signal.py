@@ -892,6 +892,19 @@ class BaseGPRFI(Component):
 
         return self._mf_rfi_k
 
+    def _finish_init(self):
+        self.init_rfi_k_base = self.inv_transform(self.init_rfi_k, self.sigma_rfi_k, self.mu_rfi_k)
+
+        self.init_params = _latent_params(self.init_rfi_k, self.signal_type)
+        self.init_params_base = _latent_params(
+            self.init_rfi_k_base, self.signal_type, suffix="_base"
+        )
+
+    def set_init_from_light_curves(self, light_curves):
+        """Start from per-source light curves ``(n_rfi_real, n_freq, n_time)``."""
+        self.init_rfi_k = self._rfi_k_from_light_curves(light_curves)
+        self._finish_init()
+
     def _mask_dummy_rfi(self, arr: Array) -> Array:
         """Zero the padded (dark dummy) rows of an (n_rfi, ...) array; no-op unpadded."""
         return arr.at[self.n_rfi_real:].set(0)
@@ -1221,6 +1234,10 @@ class ComplexRFIVarAntFine(BaseGPRFI):
         elif init_type == "matched-filter":
             print("Using matched-filter estimate for rfi_A init")
             self.init_rfi_k = self._matched_filter_estimate(tab_config)
+        elif init_type == "linear-solve":
+            # Solved by tabascal.linear_init once every component is set up.
+            print("Using a linear solve for rfi_A init")
+            self.init_rfi_k = self.mu_rfi_k
         elif init_type == "truth":
             print("Using truth for rfi_A init")
             self.init_rfi_k = self.true_rfi_k_A
@@ -1245,14 +1262,9 @@ class ComplexRFIVarAntFine(BaseGPRFI):
             )
             self.init_rfi_k = self.masked_forward_transform(base_sample, self.sigma_rfi_k, self.mu_rfi_k)
         else:
-            raise ValueError(f"Provided init type: {init_type} is not valid. Choose from (prior, est, matched-filter, truth, zeros, ones, sample).")
+            raise ValueError(f"Provided init type: {init_type} is not valid. Choose from (prior, est, matched-filter, linear-solve, truth, zeros, ones, sample).")
 
-        self.init_rfi_k_base = self.inv_transform(self.init_rfi_k, self.sigma_rfi_k, self.mu_rfi_k)
-
-        self.init_params = _latent_params(self.init_rfi_k, self.signal_type)
-        self.init_params_base = _latent_params(
-            self.init_rfi_k_base, self.signal_type, suffix="_base"
-        )
+        self._finish_init()
 
     def _validate_dimensions(self):
         """Ensure all setup operations completed successfully"""
@@ -1544,6 +1556,10 @@ class ComplexRFIConstAntFine(BaseGPRFI):
         elif init_type == "matched-filter":
             print("Using matched-filter estimate for rfi_A init")
             self.init_rfi_k = self._matched_filter_estimate(tab_config)
+        elif init_type == "linear-solve":
+            # Solved by tabascal.linear_init once every component is set up.
+            print("Using a linear solve for rfi_A init")
+            self.init_rfi_k = self.mu_rfi_k
         elif init_type == "truth":
             print("Using truth for rfi_A init")
             self.init_rfi_k = self.true_rfi_k_A
@@ -1566,14 +1582,9 @@ class ComplexRFIConstAntFine(BaseGPRFI):
             )
             self.init_rfi_k = self.masked_forward_transform(base_sample, self.sigma_rfi_k, self.mu_rfi_k)
         else:
-            raise ValueError(f"Provided init type: {init_type} is not valid. Choose from (prior, est, matched-filter, truth, zeros, ones, sample).")
+            raise ValueError(f"Provided init type: {init_type} is not valid. Choose from (prior, est, matched-filter, linear-solve, truth, zeros, ones, sample).")
 
-        self.init_rfi_k_base = self.inv_transform(self.init_rfi_k, self.sigma_rfi_k, self.mu_rfi_k)
-
-        self.init_params = _latent_params(self.init_rfi_k, self.signal_type)
-        self.init_params_base = _latent_params(
-            self.init_rfi_k_base, self.signal_type, suffix="_base"
-        )
+        self._finish_init()
 
     def _validate_dimensions(self):
         """Ensure all setup operations completed successfully"""
