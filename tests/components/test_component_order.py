@@ -286,7 +286,7 @@ EXPECTED_LOCATIONS = {
     "ci/reframe/data/tab_target_riemann.yaml": 1,
     "examples/tab_target.yaml": 1,
     "tests/data/tab_target.yaml": 1,
-    "docs/analytic_rfi_vis.md": 1,
+    "docs/analytic_rfi_vis.md": 2,
     "docs/config.md": 9,
     "docs/kernels.md": 1,
 }
@@ -652,7 +652,7 @@ def test_a_missing_producer_in_a_config_is_not_asked_for_before_anything():
     msg = str(exc.value)
     assert "model.components[1] 'rfi_vis.AnalyticVis'" in msg
     assert "'trajectory.FixedOrbit'" in msg
-    assert "which is not in model.components -- add one." in msg
+    assert "in model.components -- add one." in msg
     assert "before" not in msg
 
 

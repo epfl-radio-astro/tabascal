@@ -479,8 +479,9 @@ class AnalyticVis(Component):
     never read.
 
     The kernel differentiates the signal, the phase and the delay; the interval
-    and the tables are constants. With ``FixedOrbit`` the phase and the delay
-    are constants too, and the signal-only kernels run. Under an elevation mask each source
+    and the tables are constants. With ``FixedOrbit`` alone the phase and the delay
+    are constants too, and the signal-only kernels run; after ``OrbitDeviation`` and
+    ``PhaseCalculationRFI`` they carry gradients. Under an elevation mask each source
     is integrated alone, over the whole axis, and its visibility masked per
     cell. See ``docs/analytic_rfi_vis.md``.
     """

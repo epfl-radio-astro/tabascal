@@ -72,12 +72,13 @@ FINE_GRID = [
     "rfi_vis.RiemannVisVariableFine",
 ]
 
-#: Their names before the suffix, which are not kept as aliases -- bar the three
+#: Their names before the suffix, which are not kept as aliases -- bar the four
 #: that now name the data-grid route -- and the draft data-grid names.
 REMOVED = [
     ref.removesuffix("Fine")
     for ref in FINE_GRID
-    if ref.split(".")[1] not in ("FixedOrbitFine", "ComplexRFIVarAntFine", "ComplexRFIConstAntFine")
+    if ref.split(".")[1]
+    not in ("FixedOrbitFine", "PhaseCalculationRFIFine", "ComplexRFIVarAntFine", "ComplexRFIConstAntFine")
 ] + [
     "trajectory.FixedOrbitCoarse", "rfi_signal.ComplexRFIVarAntCoarse", "rfi_vis.PolyInterpVis",
     "rfi_vis.RiemannVisFFI", "rfi_vis.RiemannVisVariableFFI",

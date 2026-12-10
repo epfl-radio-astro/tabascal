@@ -547,6 +547,57 @@ DEFAULT_REMOTE_MAX_AGE_DAYS = 3.0
 DEFAULT_CACHE_REUSE_MAX_AGE_DAYS = 1.0
 
 
+class PathFitConfig(StrictConfigModel):
+    """Code-level mixin for the data-grid components that fit a polynomial through each cell's path.
+
+    ``trajectory.FixedOrbit`` propagates the satellites at ``path_nodes`` nodes per
+    cell and ``trajectory.PhaseCalculationRFI`` refits the delay through those
+    nodes, so a model holding both must give them the same node count
+    (:class:`ModelConfig` checks).
+    """
+
+    path_order: StrictInt = Field(
+        default=3,
+        ge=0,
+        le=3,
+        description=(
+            "Degree of the polynomial in time through each cell's geometric delay, "
+            "from 0 to 3: the analytic kernel keeps the delay's derivatives up to the third."
+        ),
+    )
+    path_nodes: Union[PositiveInt, Literal["auto"]] = Field(
+        default="auto",
+        description=(
+            "Samples per cell the path polynomial is fitted through: odd, and at least "
+            "path_order + 1. 'auto' uses 4 * path_order + 1."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _check_path_nodes(self) -> "PathFitConfig":
+        # path_order stops at 3 because the kernel keeps the delay's derivatives
+        # up to the third, so a higher degree would be fitted and then silently
+        # dropped. The default node count oversamples the degree several times
+        # over, which keeps the fit close to the least-squares one over the whole
+        # cell rather than an interpolation through the fewest points that fix a
+        # polynomial. The count must be odd: the nodes are laid out as
+        # fine_offsets lays out a cell, with the centre at index n // 2, so an
+        # even count leaves one more node before the centre than after it, and
+        # the fit runs out before the cell's end.
+        if self.path_nodes != "auto":
+            if self.path_nodes < self.path_order + 1 or self.path_nodes % 2 == 0:
+                raise ValueError(
+                    "path_nodes is how many samples per cell the path polynomial is "
+                    f"fitted through: an odd whole number of at least path_order + 1 = "
+                    f"{self.path_order + 1}, got {self.path_nodes!r}."
+                )
+        return self
+
+    @property
+    def effective_path_nodes(self) -> int:
+        return 4 * self.path_order + 1 if self.path_nodes == "auto" else self.path_nodes
+
+
 class TrajectoryConfig(StrictConfigModel):
     """Code-level mixin for satellite trajectory components that propagate configured orbits."""
 
@@ -1395,6 +1446,17 @@ class ModelConfig(StrictConfigModel):
             raise ValueError(
                 f"model.components has multiple orbit trajectory components ({refs}); "
                 "include at most one."
+            )
+
+        # 1b. trajectory.PhaseCalculationRFI refits the delay through the nodes
+        # trajectory.FixedOrbit propagated, and reads how many there are from its
+        # own options, so the two must agree.
+        nodes = {spec.ref: cfg.effective_path_nodes for spec, cfg in self.find_all(PathFitConfig)}
+        if len(set(nodes.values())) > 1:
+            listed = ", ".join(f"{ref} has {n}" for ref, n in nodes.items())
+            raise ValueError(
+                "model.components fit the path through different numbers of nodes per "
+                f"cell ({listed}): give them the same path_order and path_nodes."
             )
 
         # 2. At most one component of each kind that would overwrite or double
