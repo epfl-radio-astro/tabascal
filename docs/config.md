@@ -44,9 +44,10 @@ suffix: `trajectory.` `FixedOrbitFine`, `PhaseCalculationRFIFine`,
 `ComplexRFIConstAntFine`; `rfi_vis.` `RiemannVisFine`,
 `RiemannVisVariableFine`. The names without the
 suffix are no longer accepted, so a config or import written before the rename,
-including a saved run's YAML, needs the suffix added. Three of those names now
+including a saved run's YAML, needs the suffix added. Four of those names now
 belong to the data-grid route instead: `trajectory.FixedOrbit`,
-`rfi_signal.ComplexRFIVarAnt` and `rfi_signal.ComplexRFIConstAnt`, used with
+`trajectory.PhaseCalculationRFI`, `rfi_signal.ComplexRFIVarAnt` and
+`rfi_signal.ComplexRFIConstAnt`, used with
 `rfi_vis.AnalyticVis` (see [Analytic RFI visibilities](analytic_rfi_vis.md)).
 An old config that lists them beside a `RiemannVis*` component is refused at
 validation time, naming the grids.
@@ -76,6 +77,8 @@ The following components run in **double precision only** and raise a clear
 error under `single`, so set `model.precision: double` to use them:
 
 * `trajectory.PhaseCalculationRFIFine`
+* `trajectory.PhaseCalculationRFI`
+* `trajectory.OrbitDeviation`
 * `trajectory.NoDragOrbitFine`
 * `trajectory.OrbitFine`
 
@@ -552,8 +555,8 @@ The estimate is per baseline, since $\nu_F$ is, and `TabConfig.estimate_rfi_samp
 
 The data-grid route, `trajectory.FixedOrbit` with `rfi_vis.AnalyticVis` (see [Analytic RFI visibilities](analytic_rfi_vis.md)), has its own fields directly on those two components:
 
-* `path_order` (on `trajectory.FixedOrbit`): the degree, 0 to 3, of the polynomial in time through each cell's geometric delay that `FixedOrbit` writes. The kernel keeps the delay's derivatives up to the third, so a higher degree is refused rather than dropped.
-* `path_nodes` (on `trajectory.FixedOrbit`): how many samples per cell that polynomial is fitted through, an odd number of at least `path_order + 1`, spaced symmetrically about the cell centre. `auto`, the default, is `4 * path_order + 1`, close to the least-squares fit over the whole cell.
+* `path_order` (on `trajectory.FixedOrbit`, and on `trajectory.PhaseCalculationRFI`, which refits the delay through the orbit's nodes and must lay out as many as it does): the degree, 0 to 3, of the polynomial in time through each cell's geometric delay that `FixedOrbit` writes. The kernel keeps the delay's derivatives up to the third, so a higher degree is refused rather than dropped.
+* `path_nodes` (on the same two): how many samples per cell that polynomial is fitted through, an odd number of at least `path_order + 1`, spaced symmetrically about the cell centre. `auto`, the default, is `4 * path_order + 1`, close to the least-squares fit over the whole cell.
 * `stencil`, `segments`, `terms`, `cubic_terms`, `scratch_mb` (on `rfi_vis.AnalyticVis`): each a whole number. `stencil` (0 to 4) is the half-width $h$ of the signal interpolant, the polynomial through the $2h + 1$ nearest cells on each axis; `0` holds each cell's value. `segments` (1 to 1024), `terms` (1 to 32) and `cubic_terms` (0 to 8; `0` drops the cubic phase) set the expansion of the closed-form time integral: the defaults are the measured speed/accuracy trade, and `segments: 4, terms: 16` is the conservative setting. `scratch_mb` (at least 1) bounds the GPU coefficient scratch in MiB. Other keys are refused.
 
 ### RFI light curve estimates
@@ -657,6 +660,14 @@ model:
 
   **The default of `3` is provisional.** It is a hard backstop against obviously unsuitable remote records — for one observation, SatChecker's per-satellite fallback silently returned records ~31 days old, worth ~9,663 km of ISS position error — and *not* a claim that a three-day-old element set gives adequate positional accuracy. The calibrated, observation-specific suitability policy that should replace it is tracked in [issue #101](https://github.com/epfl-radio-astro/tabascal/issues/101); it may end up rejecting records younger than three days for some orbits and baselines, or accepting older ones where independently justified.
 * `cache_reuse_max_age_days`: Request-avoidance threshold for the per-NORAD cache (default `1`). A cached record this close to the observation avoids a request. An older cached record triggers an exact-epoch nearest lookup — including against the fallback archive, since holding a stale record is not the same as the archive having answered — but remains an offline fallback if it is within `remote_max_age_days`. A response replaces it only when strictly closer to the observation. `null` always reuses the nearest acceptable cached record. When both limits are set, this value must not exceed the hard ceiling.
+
+### Orbit deviation
+
+`trajectory.OrbitDeviation` fits each satellite's offset from the orbit `trajectory.FixedOrbit` propagates, on the data grid, as a Gaussian process in time per satellite on each of the radial, in-track and cross-track axes; `trajectory.PhaseCalculationRFI` then forms the phase and the delay polynomial from the moved positions. See [Analytic RFI visibilities](analytic_rfi_vis.md#orbit-deviation) for the component list. Both run in double precision only. It starts at zero offset, which is the orbit exactly. Its options:
+
+* `std_m`: the prior standard deviation of the offset in metres, per axis in the order (radial, in-track, cross-track), or one number for all three. Default `[100, 1000, 300]`, the scale of a LEO TLE's error near its epoch, largest along the track. An offset well beyond it is barely fitted, so widen it when the records are known to be poor.
+* `corr_time_s`: the time in seconds over which the offset stays correlated, per axis or one number, the knee of each axis's power spectrum. `half_duration`, the default, is half the observation.
+* `gamma` (default `5`), `cutoff` (default `1e-6`) and `time_pad_factor` (default `2`): the roll-off past the knee, the relative power below which a mode is dropped, and the padding of the time axis, as for the RFI signal's prior.
 
 ## Gains
 

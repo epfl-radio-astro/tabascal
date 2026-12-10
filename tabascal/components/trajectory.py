@@ -17,12 +17,29 @@ from tabascal.interferometry import (
 )
 from tabascal.poly_interp import fine_offsets, fit_path
 from tabascal.components import Component, assert_attr_shape
-from tabascal.schema import PositiveInt, StrictInt, TrajectoryConfig
+from tabascal.fft_gp import (
+    knee_from_corr_scale,
+    latent_to_signal,
+    latent_to_signal_init,
+    pow_spec_nd,
+)
+from tabascal.schema import (
+    CutoffFloat,
+    FloatGe1,
+    PathFitConfig,
+    PositiveFloat,
+    PositiveInt,
+    StrictConfigModel,
+    StrictInt,
+    TrajectoryConfig,
+    _check_positive_float,
+    _is_plain_ordered_sequence,
+)
 from tabascal.timing import measure_runtime
 from tabascal.time import JulianDate, apparent_radec_of_date, gast_deg, secs_to_days, skyfield_time, timescale
 
-from typing import Literal, Optional, Union
-from pydantic import Field, model_validator
+from typing import Annotated, Literal, Optional, Tuple, Union
+from pydantic import BeforeValidator, Field, model_validator
 
 import sgp4jax
 from sgp4jax import WGS72 as gravity
@@ -244,49 +261,8 @@ class PhaseCalculationRFIFine(Component):
         }
 
 
-class FixedOrbitConfig(TrajectoryConfig):
+class FixedOrbitConfig(TrajectoryConfig, PathFitConfig):
     """Configuration for :class:`FixedOrbit` (data-grid analytic RFI route)."""
-
-    path_order: StrictInt = Field(
-        default=3,
-        ge=0,
-        le=3,
-        description=(
-            "Degree of the polynomial in time through each cell's geometric delay, "
-            "from 0 to 3: the analytic kernel keeps the delay's derivatives up to the third."
-        ),
-    )
-    path_nodes: Union[PositiveInt, Literal["auto"]] = Field(
-        default="auto",
-        description=(
-            "Samples per cell the path polynomial is fitted through: odd, and at least "
-            "path_order + 1. 'auto' uses 4 * path_order + 1."
-        ),
-    )
-
-    @model_validator(mode="after")
-    def _check_path_nodes(self) -> "FixedOrbitConfig":
-        # path_order stops at 3 because the kernel keeps the delay's derivatives
-        # up to the third, so a higher degree would be fitted and then silently
-        # dropped. The default node count oversamples the degree several times
-        # over, which keeps the fit close to the least-squares one over the whole
-        # cell rather than an interpolation through the fewest points that fix a
-        # polynomial. The count must be odd: the nodes are laid out as
-        # fine_offsets lays out a cell, with the centre at index n // 2, so an
-        # even count leaves one more node before the centre than after it, and
-        # the fit runs out before the cell's end.
-        if self.path_nodes != "auto":
-            if self.path_nodes < self.path_order + 1 or self.path_nodes % 2 == 0:
-                raise ValueError(
-                    "path_nodes is how many samples per cell the path polynomial is "
-                    f"fitted through: an odd whole number of at least path_order + 1 = "
-                    f"{self.path_order + 1}, got {self.path_nodes!r}."
-                )
-        return self
-
-    @property
-    def effective_path_nodes(self) -> int:
-        return 4 * self.path_order + 1 if self.path_nodes == "auto" else self.path_nodes
 
 
 class FixedOrbitFine(Component):
@@ -440,7 +416,10 @@ class FixedOrbit(Component):
     SKA-Low stations -- and the range calculation it feeds is ``(n_rfi, n_ant,
     n_time * n_int_time, 3)``, which is 361 GiB at 512 stations for the same four
     coefficients per cell. ``rfi_xyz`` is therefore the source position at each
-    cell centre rather than at each fine sample.
+    cell centre rather than at each fine sample, and ``rfi_xyz_nodes``
+    ``(n_rfi, n_time, n_path_nodes, 3)`` the positions at the fit's nodes, which
+    :class:`OrbitDeviation` moves and :class:`PhaseCalculationRFI` refits the
+    phase and the delay polynomial through.
     """
 
     Config = FixedOrbitConfig
@@ -448,6 +427,7 @@ class FixedOrbit(Component):
     required_inputs = {}
     output_shapes = {
         "rfi_xyz": ("n_rfi", "n_time", 3),
+        "rfi_xyz_nodes": ("n_rfi", "n_time", "n_path_nodes", 3),
         "rfi_phase": ("n_rfi", "n_ant", "n_freq", "n_time"),
         "rfi_delay_poly_us": ("n_rfi", "n_ant", "n_time", "n_path"),
     }
@@ -489,6 +469,7 @@ class FixedOrbit(Component):
     def build_constants(self):
         return {
             "rfi_xyz": self.rfi_xyz,
+            "rfi_xyz_nodes": self.rfi_xyz_nodes,
             "rfi_phase": self.rfi_phase,
             "rfi_delay_poly_us": self.rfi_delay_poly_us,
         }
@@ -501,6 +482,7 @@ class FixedOrbit(Component):
             return {
                 **state,
                 "rfi_xyz": constants[f"{prefix}/rfi_xyz"],
+                "rfi_xyz_nodes": constants[f"{prefix}/rfi_xyz_nodes"],
                 "rfi_phase": constants[f"{prefix}/rfi_phase"],
                 "rfi_delay_poly_us": constants[f"{prefix}/rfi_delay_poly_us"],
             }
@@ -534,9 +516,8 @@ class FixedOrbit(Component):
         # (n_rfi, n_ant, n_time * n_nodes), microseconds
         # The source position at each cell centre: the data-grid counterpart of
         # FixedOrbitFine's fine-grid rfi_xyz, and all the data grid has a use for.
-        self.rfi_xyz = rfi_xyz_nodes.reshape(self.n_rfi, self.n_time, self.n_path_nodes, 3)[
-            :, :, self.n_path_nodes // 2
-        ]
+        self.rfi_xyz_nodes = rfi_xyz_nodes.reshape(self.n_rfi, self.n_time, self.n_path_nodes, 3)
+        self.rfi_xyz = self.rfi_xyz_nodes[:, :, self.n_path_nodes // 2]
 
         # The phase is reduced from the full delay, but the polynomial is of the
         # delay *relative to the array mean* at each sample: a term common to
@@ -581,6 +562,7 @@ class FixedOrbit(Component):
 
         self.state_outputs = {
             "rfi_xyz": self.rfi_xyz,
+            "rfi_xyz_nodes": self.rfi_xyz_nodes,
             "rfi_phase": self.rfi_phase,
             "rfi_delay_poly_us": self.rfi_delay_poly_us,
         }
@@ -589,6 +571,9 @@ class FixedOrbit(Component):
         """Ensure all setup operations completed successfully"""
 
         assert_attr_shape(self, "rfi_xyz", (self.n_rfi, self.n_time, 3))
+        assert_attr_shape(
+            self, "rfi_xyz_nodes", (self.n_rfi, self.n_time, self.n_path_nodes, 3)
+        )
         assert_attr_shape(
             self, "rfi_phase", (self.n_rfi, self.n_ant, self.n_freq, self.n_time)
         )
@@ -982,6 +967,398 @@ class OrbitFine(Component):
         assert_attr_shape(self, "L_rfi_orbit", (self.n_rfi, 7, 7))
         assert_attr_shape(self, "init_rfi_orbit", orbit_shape)
         assert_attr_shape(self, "init_rfi_orbit_base", orbit_shape)
+
+
+#: The RIC axes, in the order the per-axis options and the deviation carry them.
+RIC_AXES = ("radial", "in-track", "cross-track")
+
+
+def _check_per_ric_axis(value) -> Tuple[float, float, float]:
+    """Three positive numbers, one per RIC axis, from a list of three or one number for all."""
+    if _is_plain_ordered_sequence(value) and getattr(value, "ndim", 1) == 0:
+        value = value.item()
+    if _is_plain_ordered_sequence(value):
+        if hasattr(value, "ndim") and value.ndim != 1:
+            raise ValueError(
+                f"takes a 1-D list of 3 entries or a single number; got {value!r}"
+            )
+        items = value.tolist() if hasattr(value, "tolist") else list(value)
+        if len(items) != 3:
+            raise ValueError(
+                f"takes 3 entries, one per axis in the order {list(RIC_AXES)}, or a "
+                f"single number for all three; got {len(items)}: {value!r}"
+            )
+        return tuple(_check_positive_float(v) for v in items)
+    return (_check_positive_float(value),) * 3
+
+
+PerRICAxis = Annotated[Tuple[float, float, float], BeforeValidator(_check_per_ric_axis)]
+
+
+def ric_basis(rfi_xyz: Array, times: Array) -> Array:
+    """The radial, in-track and cross-track unit vectors along each satellite's path.
+
+    Parameters
+    ----------
+    rfi_xyz : Array (n_rfi, n_time, 3)
+        Positions in an inertial frame (GCRS), in metres.
+    times : Array (n_time,)
+        Their times, in seconds; at least two.
+
+    Returns
+    -------
+    Array (n_rfi, n_time, 3, 3)
+        The rotation from RIC to that frame: column ``j`` is the ``j``-th RIC axis,
+        so ``basis @ d_ric`` is the offset ``d_ric`` written in the frame.
+
+    The velocity is a central difference of the positions (one-sided at the ends),
+    since the fixed orbits output none. Radial is along ``r``, cross-track along
+    ``r x v`` and in-track ``c x r``, so only the orbital plane the difference spans
+    orients the basis, and the difference's error along the track turns no axis.
+    """
+    vel = jnp.gradient(rfi_xyz, times, axis=1)
+    r_hat = rfi_xyz / jnp.linalg.norm(rfi_xyz, axis=-1, keepdims=True)
+    h = jnp.cross(rfi_xyz, vel)
+    c_hat = h / jnp.linalg.norm(h, axis=-1, keepdims=True)
+    i_hat = jnp.cross(c_hat, r_hat)
+    return jnp.stack([r_hat, i_hat, c_hat], axis=-1)
+
+
+class OrbitDeviationConfig(StrictConfigModel):
+    """Configuration for :class:`OrbitDeviation`."""
+
+    std_m: PerRICAxis = Field(
+        default=(100.0, 1000.0, 300.0),
+        description=(
+            "Prior standard deviation of the offset on the (radial, in-track, "
+            "cross-track) axes, in metres, or one number for all three. The default is "
+            "the scale of a LEO TLE's error near its epoch, largest along the track."
+        ),
+    )
+    corr_time_s: Union[PerRICAxis, Literal["half_duration"]] = Field(
+        default="half_duration",
+        description=(
+            "Time, in seconds, over which the offset stays correlated, per RIC axis or "
+            "one number for all three: the knee of each axis's power spectrum. "
+            "'half_duration' uses half the observation."
+        ),
+    )
+    gamma: PositiveFloat = Field(
+        default=5.0,
+        description="Power-law roll-off exponent past the knee, shared by the three axes.",
+    )
+    cutoff: CutoffFloat = Field(
+        default=1e-6,
+        description=(
+            "Relative power below which a time mode is dropped from the latent grid; "
+            "the retained spectrum is re-normalised after the cut."
+        ),
+    )
+    time_pad_factor: FloatGe1 = Field(
+        default=2.0,
+        description="Zero-padding factor along the time axis of the Fourier domain (>= 1).",
+    )
+
+
+class OrbitDeviation(Component):
+    """A Gaussian-process offset of each satellite from its orbit, in its RIC frame, on the data grid.
+
+    The orbit places each satellite on the path its orbit record propagates
+    to. Where that path is wrong by more than a fraction of a fringe, the RFI
+    phase is wrong with it, and only a complex amplitude can take up the
+    difference. This component moves each satellite off the upstream
+    ``rfi_xyz_nodes`` -- :class:`FixedOrbit`'s positions at the nodes its delay
+    polynomial is fitted through -- by ``R(t) d(t)``: ``d`` is one real Gaussian
+    process in time per satellite per radial, in-track and cross-track axis, and
+    ``R(t)`` the rotation from that frame to the GCRS the positions are in
+    (:func:`ric_basis`).
+
+    It runs between the orbit and the phase calculation,
+    ``trajectory.FixedOrbit`` -> ``trajectory.OrbitDeviation`` ->
+    ``trajectory.PhaseCalculationRFI``, which the dependency sort arranges
+    whatever order they are listed in.
+
+    Each axis's prior is the same Fourier GP the RFI amplitude uses
+    (:mod:`tabascal.fft_gp`), in the real signal space: the data-grid time axis
+    padded by ``time_pad_factor``, with the spectrum normalised so the deviation
+    has standard deviation ``std_m`` metres on that axis. The nodes sit on a
+    regular grid ``int_time / n_path_nodes`` apart, laid out as a fine grid of
+    ``n_path_nodes`` samples per cell, so the GP is supersampled onto them. The
+    three axes share one latent grid, the modes the shortest ``corr_time_s``
+    keeps. It starts at zero deviation, which reproduces the orbit exactly.
+
+    The orbit's ``rfi_phase`` and ``rfi_delay_poly_us`` are stale once the
+    satellites move, so the model must also hold a phase calculation (see
+    ``invalidates``). ``rfi_xyz`` is rewritten as the moved cell centres and
+    ``rfi_orbit_dev`` is the deviation there, ``(n_rfi, n_time, 3)``.
+    """
+
+    requires_double = True
+    required_inputs = {"rfi_xyz_nodes": ("n_rfi", "n_time", "n_path_nodes", 3)}
+    output_shapes = {
+        "rfi_xyz_nodes": ("n_rfi", "n_time", "n_path_nodes", 3),
+        "rfi_xyz": ("n_rfi", "n_time", 3),
+        "rfi_orbit_dev": ("n_rfi", "n_time", 3),
+    }
+    invalidates = ("rfi_phase", "rfi_delay_poly_us")
+
+    Config = OrbitDeviationConfig
+
+    parameter_shapes = {"rfi_orbit_dev_base": ("n_rfi", 3, "n_k_time_dev")}
+
+    def setup(self, config):
+        """All validation and error-prone operations here"""
+        self.require_double(config)
+        try:
+            self.std = list(self.config.std_m)
+            corr_time = self.config.corr_time_s
+            if corr_time == "half_duration":
+                extent = float(np.max(config.times) - np.min(config.times))
+                corr_time = ((extent if extent > 0.0 else float(config.int_time)) / 2,) * 3
+            self.corr_time = list(corr_time)
+            self.gamma = self.config.gamma
+            self.cutoff = self.config.cutoff
+            self.time_pad_factor = self.config.time_pad_factor
+
+            self.n_rfi = config.n_rfi
+            self.n_time = config.n_time
+            self.int_time = float(config.int_time)
+            times = np.asarray(config.times, dtype=np.float64)
+            # Relative to the first sample: only differences enter the basis.
+            self.times = times - times[0]
+
+            self._compute_gp_params()
+            self._compute_init_params()
+            self._set_outputs()
+
+        except Exception as e:
+            raise RuntimeError(f"{self.__class__.__name__} setup failed: {e}")
+
+    def _gp_init(self, n_nodes: int):
+        """``latent_to_signal_init`` onto ``n_nodes`` nodes per cell: the latent
+        grid does not depend on the count, only the pads and crop onto it do."""
+        return latent_to_signal_init(
+            [self.n_time],
+            [self.int_time],
+            [self.time_pad_factor],
+            [n_nodes],
+            1.0,
+            [max(self.k0s)],
+            [self.gamma],
+            self.cutoff,
+            signal_type="real",
+        )
+
+    def _compute_gp_params(self):
+
+        # One latent grid for all three axes: the cut of the broadest spectrum,
+        # which with a shared gamma is the shortest correlation time's.
+        self.k0s = [float(knee_from_corr_scale(t)) for t in self.corr_time]
+        _, self.ks, _, _ = self._gp_init(1)
+        # Each axis's own spectrum on that grid, normalised so the deviation's
+        # variance, sum(P) for Hartley coefficients, is std**2.
+        pk_axes = jnp.stack(
+            [pow_spec_nd(self.ks, 1.0, [k0], [self.gamma]) for k0 in self.k0s]
+        )
+        pk_axes = pk_axes / jnp.sum(pk_axes, axis=1, keepdims=True)
+        pk_axes = pk_axes * jnp.asarray(self.std)[:, None] ** 2
+        self.n_k_time_dev = pk_axes.shape[1]
+        self.sigma_rfi_orbit_dev = jnp.sqrt(pk_axes)  # (3, n_k_time_dev)
+        assert_attr_shape(self, "sigma_rfi_orbit_dev", (3, self.n_k_time_dev))
+
+        print("\nOrbit deviation specs")
+        print(f"std (m)        : {self.std}  ({', '.join(RIC_AXES)})")
+        print(f"corr_time (s)  : {self.corr_time}")
+        print(f"(gamma, cutoff): ({self.gamma}, {self.cutoff:.1e})")
+        print(f"n_k_time       : {self.n_k_time_dev}")
+
+    def _compute_init_params(self):
+        zeros = jnp.zeros((self.n_rfi, 3, self.n_k_time_dev))
+        self.init_params = {"rfi_orbit_dev": zeros}
+        self.init_params_base = {"rfi_orbit_dev_base": zeros}
+
+    def build_set_params(self):
+        shape = (self.n_rfi, 3, self.n_k_time_dev)
+
+        def set_params(params):
+            params["rfi_orbit_dev_base"] = standard_normal("rfi_orbit_dev_base", shape)
+            return params
+
+        return set_params
+
+    def build_constants(self):
+        return {"sigma_rfi_orbit_dev": self.sigma_rfi_orbit_dev}
+
+    def build_forward(self):
+        """Return pure, JIT-compatible function"""
+        prefix = self.prefix
+        n_time, int_time, times = self.n_time, self.int_time, self.times
+        gp_init = self._gp_init
+
+        def forward(params, state, constants):
+            base = state["rfi_xyz_nodes"]
+            n_rfi, _, n_nodes, _ = base.shape
+            # The node count is the orbit's option, static here: the pads and
+            # node times onto it are formed while tracing.
+            _, _, pads, ss_idxs = gp_init(n_nodes)
+            node_times = (times[:, None] + fine_offsets(n_nodes, int_time)[None, :]).ravel()
+
+            def to_signal(latent):
+                return latent_to_signal(latent, pads, ss_idxs, signal_type="real")
+
+            sigma = constants[f"{prefix}/sigma_rfi_orbit_dev"]
+            dev_k = sigma[None] * params["rfi_orbit_dev_base"]
+            # (n_rfi, 3, n_time * n_nodes) -> (n_rfi, n_time * n_nodes, 3)
+            dev_ric = jnp.swapaxes(vmap(vmap(to_signal))(dev_k), 1, 2)
+
+            flat = base.reshape(n_rfi, n_time * n_nodes, 3)
+            basis = ric_basis(flat, jnp.asarray(node_times))
+            moved = (flat + jnp.einsum("stij,stj->sti", basis, dev_ric)).reshape(base.shape)
+            centre = n_nodes // 2
+            dev_centre = dev_ric.reshape(base.shape)[:, :, centre]
+
+            return {
+                **state,
+                "rfi_xyz_nodes": moved,
+                "rfi_xyz": moved[:, :, centre],
+                "rfi_orbit_dev": dev_centre,
+            }
+
+        return forward
+
+    def _set_outputs(self):
+        # Placeholders: the forward writes all three from the orbit's nodes, whose
+        # count is the orbit's option and so is not known here.
+        self.state_outputs = {
+            "rfi_xyz_nodes": jnp.zeros((self.n_rfi, self.n_time, 1, 3)),
+            "rfi_xyz": jnp.zeros((self.n_rfi, self.n_time, 3)),
+            "rfi_orbit_dev": jnp.zeros((self.n_rfi, self.n_time, 3)),
+        }
+
+
+class PhaseCalculationRFIConfig(PathFitConfig):
+    """Configuration for :class:`PhaseCalculationRFI`."""
+
+
+class PhaseCalculationRFI(Component):
+    """:class:`FixedOrbit`'s phase and delay polynomial, computed in JAX from the state.
+
+    The data-grid twin of :class:`PhaseCalculationRFIFine`. It reads the source
+    positions at the path-fit nodes, ``rfi_xyz_nodes``, and forms what
+    :class:`FixedOrbit` forms from them at setup: ``rfi_phase`` at the channel
+    and cell centres, reduced to a turn, and ``rfi_delay_poly_us``, the
+    least-squares polynomial through each cell's delay relative to the array
+    mean. Since it is a differentiable function of the positions, a component
+    that moves them (:class:`OrbitDeviation`) can be fitted through
+    :class:`~tabascal.components.rfi_vis.AnalyticVis`, which then runs its
+    kernels for the phase and delay tangents as well as the signal's.
+
+    It refits through the orbit's nodes, so ``path_order`` and ``path_nodes``
+    must lay out the same node count as ``trajectory.FixedOrbit``'s; a config
+    where they differ is refused when it loads. Double precision only: the
+    unreduced phase is ~1e6 turns.
+    """
+
+    Config = PhaseCalculationRFIConfig
+
+    requires_double = True
+    required_inputs = {"rfi_xyz_nodes": ("n_rfi", "n_time", "n_path_nodes", 3)}
+    output_shapes = {
+        "rfi_phase": ("n_rfi", "n_ant", "n_freq", "n_time"),
+        "rfi_delay_poly_us": ("n_rfi", "n_ant", "n_time", "n_path"),
+    }
+
+    parameters = {}
+
+    def setup(self, config):
+        """All validation and error-prone operations here"""
+        self.require_double(config)
+        try:
+            self.n_rfi = config.n_rfi
+            self.n_ant = config.n_ant
+            self.n_freq = config.n_freq
+            self.n_time = config.n_time
+            self.n_path_nodes = self.config.effective_path_nodes
+            int_time = float(config.int_time)
+
+            # The antennas at the nodes, as FixedOrbit forms them.
+            dt = fine_offsets(self.n_path_nodes, int_time)
+            times_jd = JulianDate(config.times_jd)
+            times_jd_nodes = (times_jd[:, None] + secs_to_days(dt)[None, :]).ravel()
+            self.ants_xyz = jnp.asarray(itrs_to_gcrs_sf(config.ants_itrf, times_jd_nodes))
+            self.ants_w = jnp.asarray(
+                tracking_uvw(config.ants_itrf, times_jd_nodes, config.phase_centre)[..., -1]
+            )
+            # fit_path's least-squares map from a cell's nodes to the delay and
+            # its derivatives at the centre, (n_path, n_nodes).
+            self.fit = jnp.asarray(fit_path(np.eye(self.n_path_nodes), dt, self.config.path_order).T)
+            self.n_path = self.fit.shape[0]
+            self.freq_mhz = jnp.asarray(np.asarray(config.freqs, dtype=np.float64) / 1e6)
+
+            self._set_outputs()
+            n_nodes_total = self.n_time * self.n_path_nodes
+            assert_attr_shape(self, "ants_xyz", (self.n_ant, n_nodes_total, 3))
+            assert_attr_shape(self, "ants_w", (self.n_ant, n_nodes_total))
+
+        except Exception as e:
+            raise RuntimeError(f"{self.__class__.__name__} setup failed: {e}")
+
+    def build_set_params(self):
+
+        def set_params(params):
+            return params
+
+        return set_params
+
+    def build_constants(self):
+        return {
+            "ants_xyz": self.ants_xyz,
+            "ants_w": self.ants_w,
+            "fit": self.fit,
+            "freq_mhz": self.freq_mhz,
+        }
+
+    def build_forward(self):
+        """Return pure, JIT-compatible function"""
+        prefix = self.prefix
+        n_nodes, n_time = self.n_path_nodes, self.n_time
+
+        def forward(params, state, constants):
+            xyz = state["rfi_xyz_nodes"]
+            if xyz.shape[2] != n_nodes:
+                raise ValueError(
+                    f"PhaseCalculationRFI fits through {n_nodes} nodes per cell, but "
+                    f"rfi_xyz_nodes has {xyz.shape[2]}: give it the orbit's path_order "
+                    "and path_nodes."
+                )
+            n_rfi = xyz.shape[0]
+            ants_xyz = constants[f"{prefix}/ants_xyz"]
+            ants_w = constants[f"{prefix}/ants_w"]
+            xyz = xyz.reshape(n_rfi, n_time * n_nodes, 3)
+            # The path and delay as FixedOrbit has them: range plus w, and the
+            # delay in microseconds with the sign that makes the phase 2 pi f tau.
+            path = jnp.linalg.norm(ants_xyz[None] - xyz[:, None], axis=-1) + ants_w[None]
+            delay = (-path / 299792458.0 * 1e6).reshape(n_rfi, -1, n_time, n_nodes)
+
+            rel = delay - jnp.mean(delay, axis=1, keepdims=True)
+            rfi_delay_poly_us = rel @ constants[f"{prefix}/fit"].T
+
+            turns = constants[f"{prefix}/freq_mhz"][None, None, :, None] * delay[..., n_nodes // 2][:, :, None, :]
+            rfi_phase = 2.0 * jnp.pi * (turns % 1)
+
+            return {**state, "rfi_phase": rfi_phase, "rfi_delay_poly_us": rfi_delay_poly_us}
+
+        return forward
+
+    def _set_outputs(self):
+        self.state_outputs = {
+            "rfi_phase": sharded_rfi_zeros(
+                (self.n_rfi, self.n_ant, self.n_freq, self.n_time), None
+            ),
+            "rfi_delay_poly_us": sharded_rfi_zeros(
+                (self.n_rfi, self.n_ant, self.n_time, self.n_path), None
+            ),
+        }
 
 
 def tracked_radec(phase_centre: dict, times_jd: NDArray):

@@ -18,7 +18,13 @@ from tabascal.components.rfi_signal import (
     ComplexRFIVarAntFine,
 )
 from tabascal.components.rfi_vis import AnalyticVis, RiemannVisFine
-from tabascal.components.trajectory import FixedOrbit, FixedOrbitFine
+from tabascal.components.trajectory import (
+    FixedOrbit,
+    FixedOrbitFine,
+    OrbitDeviation,
+    PhaseCalculationRFI,
+    ric_basis,
+)
 from tabascal.interferometry import calculate_rfi_vis_blocked
 from tabascal.poly_interp import fine_offsets, interp_tables, monomial_tables
 from tabascal.schema import ConfigValidationError, validate_config
@@ -95,8 +101,10 @@ def make_config(
 
 
 def _build_comp(cls, cfg):
-    if cls is FixedOrbit:
+    if cls in (FixedOrbit, PhaseCalculationRFI):
         return cls(cfg._traj_kwargs)
+    if cls is OrbitDeviation:
+        return cls(getattr(cfg, "_dev_kwargs", {}))
     if issubclass(cls, BaseGPRFI):
         return cls(cfg._sig_kwargs)
     if cls is AnalyticVis:
@@ -224,8 +232,10 @@ class TestFixedOrbit:
     def test_writes_the_data_grid(self, order):
         state = trajectory_state(FixedOrbit, make_config(rfi_args={"path_order": order}))
         assert {k: v.shape for k, v in state.items()} == {
-            "rfi_xyz": (1, 6, 3), "rfi_phase": (1, 4, 2, 6), "rfi_delay_poly_us": (1, 4, 6, order + 1),
+            "rfi_xyz": (1, 6, 3), "rfi_xyz_nodes": (1, 6, 4 * order + 1, 3),
+            "rfi_phase": (1, 4, 2, 6), "rfi_delay_poly_us": (1, 4, 6, order + 1),
         }
+        np.testing.assert_array_equal(state["rfi_xyz"], state["rfi_xyz_nodes"][:, :, 2 * order])
 
     def test_the_node_fit_is_the_all_samples_fit(self):
         """The default 13 nodes give the delay a 41-node fit does, at 41 samples per cell."""
@@ -493,3 +503,125 @@ class TestComponentOrder:
         assert "'rfi_signal.ComplexRFIVarAntFine' (model.components[2]) writes it, but on the fine grid" in message
         assert "'rfi_signal.ComplexRFIVarAnt'" in message
         assert "add one" not in message and "wrong order" not in message
+
+
+def circular_nodes(cfg, n_nodes, n_rfi=1):
+    """An inclined circular orbit at the node times, ``(n_rfi, n_time, n_nodes, 3)``, and those times."""
+    t = (np.asarray(cfg.times)[:, None] + fine_offsets(n_nodes, cfg.int_time)).ravel()
+    w, inc = 2 * np.pi / 5400.0, 0.9
+    tilt = np.array([[1, 0, 0], [0, np.cos(inc), -np.sin(inc)], [0, np.sin(inc), np.cos(inc)]])
+    xyz = 6.9e6 * np.stack([np.cos(w * t), np.sin(w * t), 0 * t], -1) @ tilt.T
+    return jnp.asarray(np.broadcast_to(xyz.reshape(cfg.n_time, n_nodes, 3), (n_rfi, cfg.n_time, n_nodes, 3))), t
+
+
+@pytest.mark.requires_double
+class TestDataGridDeviation:
+
+    @pytest.mark.parametrize("order", [0, 3])
+    def test_the_phase_calculation_is_the_orbits_own(self, order):
+        cfg = make_config(n_ant=5, rfi_args={"path_order": order})
+        orbit = trajectory_state(FixedOrbit, cfg)
+        calc = PhaseCalculationRFI(cfg._traj_kwargs)
+        calc.setup(cfg)
+        state = calc.build_forward()({}, {"rfi_xyz_nodes": orbit["rfi_xyz_nodes"]}, make_constants(calc))
+        # Across the cell, as a fitted polynomial: 1e-9 us is 0.3 um of path.
+        dt = fine_offsets(41, cfg.int_time)
+        basis = dt[:, None] ** np.arange(order + 1) / np.array([factorial(k) for k in range(order + 1)])
+        diff = np.asarray(state["rfi_delay_poly_us"] - orbit["rfi_delay_poly_us"]) @ basis.T
+        assert np.abs(diff).max() < 1e-9
+        d = state["rfi_phase"] - orbit["rfi_phase"]
+        assert float(jnp.abs((d + jnp.pi) % (2 * jnp.pi) - jnp.pi).max()) < 1e-6
+
+    @pytest.mark.parametrize("n_time, n_nodes, pad", [(6, 13, 2.0), (7, 1, 1.0), (5, 5, 1.5)])
+    def test_the_deviation_is_a_ric_offset_with_the_configured_prior(self, n_time, n_nodes, pad):
+        """Zero is the orbit exactly; otherwise R^T (xyz - base) is the deviation, linear in
+        the latents, so its Jacobian gives the prior std at every node exactly."""
+        cfg = make_config(n_rfi=2, n_time=n_time)
+        std = [30.0, 200.0, 70.0]
+        dev = OrbitDeviation({"std_m": std, "corr_time_s": [40.0, 90.0, 60.0], "time_pad_factor": pad})
+        dev.setup(cfg)
+        base, t = circular_nodes(cfg, n_nodes, n_rfi=2)
+        forward, constants = dev.build_forward(), make_constants(dev)
+        zero = forward(dev.init_params_base, {"rfi_xyz_nodes": base}, constants)
+        assert jnp.array_equal(zero["rfi_xyz_nodes"], base) and not jnp.any(zero["rfi_orbit_dev"])
+
+        basis = ric_basis(base.reshape(2, -1, 3), jnp.asarray(t))
+
+        def ric(latents):
+            out = forward({"rfi_orbit_dev_base": latents}, {"rfi_xyz_nodes": base}, constants)
+            moved = out["rfi_xyz_nodes"].reshape(2, -1, 3) - base.reshape(2, -1, 3)
+            return jnp.einsum("stji,stj->sti", basis, moved), out
+
+        latents = jax.random.normal(jax.random.PRNGKey(1), dev.init_params_base["rfi_orbit_dev_base"].shape)
+        dev_nodes, out = ric(latents)
+        centre = dev_nodes.reshape(2, n_time, n_nodes, 3)[:, :, n_nodes // 2]
+        np.testing.assert_allclose(out["rfi_orbit_dev"], centre, atol=1e-6)
+        np.testing.assert_array_equal(out["rfi_xyz"], out["rfi_xyz_nodes"][:, :, n_nodes // 2])
+
+        jac = jax.jacfwd(lambda b: ric(b)[0])(dev.init_params_base["rfi_orbit_dev_base"])
+        prior = jnp.sqrt(jnp.sum(jac**2, axis=(3, 4, 5)))[0]  # (n_time * n_nodes, 3)
+        np.testing.assert_allclose(prior, np.broadcast_to(std, prior.shape), rtol=1e-6)
+
+    def test_the_gradient_reaches_the_deviation_through_the_analytic_kernel(self):
+        """FixedOrbit -> OrbitDeviation -> PhaseCalculationRFI -> AnalyticVis, against central
+        differences of the phase and of the visibilities. The unreduced phase is ~1e6 turns,
+        so float64 leaves the phase ~1e-8 rad of noise and the kernel's forward ~1e-8 of
+        the loss: the steps are the smallest that clear them, and the tolerances what is
+        left. (The relative delay moves ~1e-8 us per metre, below that floor, so it is held
+        to FixedOrbit's values above rather than differenced.)"""
+        cfg = make_config(n_ant=4, rfi_args={"analytic": PRECISE})
+        cfg._dev_kwargs = {"std_m": 1.0}
+        chain = [FixedOrbit, OrbitDeviation, PhaseCalculationRFI, ComplexRFIVarAnt, AnalyticVis]
+        run, params = run_route(chain, cfg)
+        trajectory, _ = run_route(chain[:3], cfg)
+        key = jax.random.split(jax.random.PRNGKey(3), 4)
+        dev = OrbitDeviation(cfg._dev_kwargs)
+        dev.setup(cfg)
+        shape = dev.init_params_base["rfi_orbit_dev_base"].shape
+        x0, direction = jax.random.normal(key[0], shape), jax.random.normal(key[1], shape)
+        w_vis = jax.random.normal(key[2], (cfg.n_bl, cfg.n_freq, cfg.n_time, 2)) @ jnp.array([1.0, 1j])
+        w_phase = jax.random.normal(key[3], (1, cfg.n_ant, cfg.n_freq, cfg.n_time))
+
+        def phase(x):
+            return jnp.sum(w_phase * jnp.cos(trajectory({"rfi_orbit_dev_base": x})["rfi_phase"]))
+
+        def vis(x):
+            return jnp.sum((run({**params, "rfi_orbit_dev_base": x})["vis_rfi"] * jnp.conj(w_vis)).real)
+
+        for loss, h, rtol in ((phase, 1e-4, 1e-4), (vis, 0.3, 2e-3)):
+            fd = (loss(x0 + h * direction) - loss(x0 - h * direction)) / (2 * h)
+            np.testing.assert_allclose(jnp.vdot(jax.grad(loss)(x0), direction), fd, rtol=rtol)
+
+    def test_config(self):
+        for bad in ({"std_m": [1.0, 2.0]}, {"std_m": -1.0}, {"amplitude": 1.0}, {"std_m": None}):
+            with pytest.raises(ConfigValidationError):
+                OrbitDeviation(bad)
+        assert OrbitDeviation({"std_m": 5.0}).config.std_m == (5.0,) * 3
+        dev = OrbitDeviation({})
+        dev.setup(make_config())
+        assert dev.corr_time == [20.0] * 3  # half of the 40 s between the first and last cells
+
+
+class TestDataGridDeviationOrder:
+
+    def test_a_stale_phase_is_refused_and_the_sort_places_the_chain(self):
+        listed = ["rfi_vis.AnalyticVis", "trajectory.OrbitDeviation", "rfi_signal.ComplexRFIVarAnt", "trajectory.FixedOrbit"]
+        with pytest.raises(ConfigValidationError, match="leaves stale") as exc:
+            validate_config({"model": {"components": listed, "precision": "double"}})
+        assert "Add 'trajectory.PhaseCalculationRFI' to model.components." in str(exc.value)
+
+        cfg = validate_config({"model": {"components": listed + ["trajectory.PhaseCalculationRFI"], "precision": "double"}})
+        refs = [spec.ref for spec in cfg.model.components]
+        chain = ["trajectory.FixedOrbit", "trajectory.OrbitDeviation", "trajectory.PhaseCalculationRFI", "rfi_vis.AnalyticVis"]
+        assert [refs.index(r) for r in chain] == sorted(refs.index(r) for r in chain)
+
+    def test_the_orbit_and_the_phase_calculation_must_share_their_nodes(self):
+        components = [
+            {"trajectory.FixedOrbit": {"path_order": 2}},
+            "trajectory.PhaseCalculationRFI", "rfi_signal.ComplexRFIVarAnt", "rfi_vis.AnalyticVis",
+        ]
+        with pytest.raises(ConfigValidationError, match="trajectory.FixedOrbit has 9, trajectory.PhaseCalculationRFI has 13"):
+            validate_config({"model": {"components": components, "precision": "double"}})
+        components[1] = {"trajectory.PhaseCalculationRFI": {"path_order": 2}}
+        validate_config({"model": {"components": components, "precision": "double"}})
+

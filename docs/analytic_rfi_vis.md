@@ -39,8 +39,12 @@ one is refused when the model is assembled, naming the key and both grids.
 | Component | Writes | Shape |
 |---|---|---|
 | `trajectory.FixedOrbit` | `rfi_xyz` | `(n_rfi, n_time, 3)` |
+| | `rfi_xyz_nodes` | `(n_rfi, n_time, path_nodes, 3)` |
 | | `rfi_phase` | `(n_rfi, n_ant, n_freq, n_time)` |
 | | `rfi_delay_poly_us` | `(n_rfi, n_ant, n_time, path_order + 1)` |
+| `trajectory.OrbitDeviation` | `rfi_xyz_nodes`, `rfi_xyz` (moved) | as above |
+| | `rfi_orbit_dev` | `(n_rfi, n_time, 3)` |
+| `trajectory.PhaseCalculationRFI` | `rfi_phase`, `rfi_delay_poly_us` | as above |
 | `rfi_signal.ComplexRFIVarAnt` / `ComplexRFIConstAnt` | `rfi_A` | `(n_rfi, n_ant, n_freq, n_time)` |
 | `rfi_vis.AnalyticVis` | `vis_rfi` (added to) | `(n_bl, n_freq, n_time)` |
 
@@ -71,12 +75,49 @@ times slower there than an unmasked one.
 **Integral.** The time integral of the product is closed form; the frequency
 average is the same `n_int_freq`-point rule as the fine grid. The signal, the
 phase and the delay are differentiated; the interval and the tables are
-constants. With `FixedOrbit` the phase and the delay are constant too, and only
-the signal-only kernels run.
+constants. With `FixedOrbit` alone the phase and the delay are constant too,
+and only the signal-only kernels run; with an orbit deviation they carry
+gradients and the full kernels run.
+
+## Orbit deviation
+
+Where an orbit record is off by more than a fraction of a fringe, the phase is
+wrong with it, and only a complex RFI amplitude can take up the difference.
+`trajectory.OrbitDeviation` moves each satellite off `FixedOrbit`'s path by a
+Gaussian-process offset in its radial, in-track and cross-track (RIC) frame,
+and `trajectory.PhaseCalculationRFI` forms the phase and the delay polynomial
+again from the moved positions, in JAX, so the offset is fitted through the
+kernel:
+
+```yaml
+model:
+  precision: double
+  components:
+    - trajectory.FixedOrbit:
+        norad_ids: [20452, 38833, 45854]
+    - trajectory.OrbitDeviation:
+        std_m: [1000, 30000, 10000]
+    - trajectory.PhaseCalculationRFI
+    - rfi_signal.ComplexRFIVarAnt:
+        signal_type: real
+    - rfi_vis.AnalyticVis
+    - ast_vis.GPVisAst
+    - gains.UnitaryGains
+```
+
+`OrbitDeviation` moves the positions at the path-fit nodes, `rfi_xyz_nodes`,
+and leaves `FixedOrbit`'s phase and delay stale, so a model with it and no
+`PhaseCalculationRFI` is refused when the config loads. `PhaseCalculationRFI`
+refits through those nodes, so its `path_order` and `path_nodes` must give the
+same node count as the orbit's (the defaults do). Both need
+`model.precision: double`: the unreduced phase is ~1e6 turns. The prior and its
+options are those of the fine-grid deviation; see
+[the configuration reference](config.md#orbit-deviation).
 
 ## Options
 
-Configure `path_order` and `path_nodes` on `trajectory.FixedOrbit`, and
+Configure `path_order` and `path_nodes` on `trajectory.FixedOrbit` (and the
+same on `trajectory.PhaseCalculationRFI` where there is one), and
 `n_int_freq`, `stencil`, `segments`, `terms`, `cubic_terms`, and `scratch_mb`
 directly on `rfi_vis.AnalyticVis`; see
 [the configuration reference](config.md). The defaults (`stencil: 1`,
@@ -86,10 +127,9 @@ integral to ~1e-5.
 
 ## Limits
 
-- No fitted orbit on this grid: `NoDragOrbit`, `Orbit` and
-  `PhaseCalculationRFI` exist only as `*Fine`. The kernel carries the delay's
-  gradient, but no data-grid trajectory yet forms the delay polynomial from
-  fitted orbital parameters.
+- No fitted orbital elements on this grid: `NoDragOrbit` and `Orbit` exist only
+  as `*Fine`. The trajectory can be fitted as an offset from `FixedOrbit`
+  (see [Orbit deviation](#orbit-deviation)).
 - Each `(a1, a2)` baseline may appear once (reversed pairs and autocorrelations
   are fine).
 
