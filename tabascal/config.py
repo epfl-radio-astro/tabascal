@@ -4,6 +4,7 @@ from tabascal.components import (
     rfi_grid,
     validate_component_order,
 )
+from tabascal.components.gains import UnitaryGains
 from tabascal.components.likelihood import gaussian
 from tabascal.distributed import (
     constrain_baselines,
@@ -790,6 +791,12 @@ class Model:
                 components.append(entry.instantiate())
             else:
                 components.append(_parse_component_entry(entry, idx).instantiate())
+        # vis_obs is what the likelihood compares with the data, and only a gains
+        # component writes it. A model listing none is taken at its word that
+        # there are no gains to fit: the sum of whatever sky and RFI terms it
+        # has is observed as it is, which is UnitaryGains.
+        if not any("vis_obs" in comp.output_shapes for comp in components):
+            components.append(UnitaryGains())
         self.components = components
 
         # The components chain through a shared state dict, each reading keys the
@@ -889,12 +896,13 @@ class Model:
 
             state = forward(params, state, constants)
 
-            numpyro.deterministic("rfi_phase", state["rfi_phase"])
-            numpyro.deterministic("rfi_A", state["rfi_A"])
-            # The data-grid route's third RFI input, which write.rfi_vis_per_sat
-            # needs to re-evaluate AnalyticVis one source at a time.
-            if "rfi_delay_poly_us" in state:
-                numpyro.deterministic("rfi_delay_poly_us", state["rfi_delay_poly_us"])
+            # The RFI visibility op's inputs, which write.rfi_vis_per_sat needs
+            # to re-evaluate it one source at a time: the amplitude and phase,
+            # and the data-grid route's delay polynomial. A model with no RFI
+            # components has none of them, and vis_rfi below stays zero.
+            for site in ("rfi_phase", "rfi_A", "rfi_delay_poly_us"):
+                if site in state:
+                    numpyro.deterministic(site, state[site])
 
             numpyro.deterministic("vis_rfi", state["vis_rfi"])
             numpyro.deterministic("vis_ast", state["vis_ast"])
