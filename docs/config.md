@@ -52,7 +52,7 @@ belong to the data-grid route instead: `trajectory.FixedOrbit`,
 An old config that lists them beside a `RiemannVis*` component is refused at
 validation time, naming the grids.
 
-Each component declares the state keys it reads and the keys it writes. A component that writes a key it also reads adds into it (`ast_vis.GPVisAst` and `ast_vis.DiscreteSkyVis` both add into `vis_ast`), and such components keep the order they were listed in among themselves. A list that leaves out a component another one needs is rejected by name when the configuration is validated, before anything is computed, saying which key is missing and what produces it.
+Each component declares the state keys it reads and the keys it writes. A component that writes a key it also reads adds into it (`ast_vis.GPVisAst` and `ast_vis.DiscreteSkyVis` both add into `vis_ast`), and such components keep the order they were listed in among themselves. The exception is a pair that does not commute: `trajectory.OrbitTimeOffset` is sorted ahead of `trajectory.OrbitDeviation`, which both move the satellite's positions. A list that leaves out a component another one needs is rejected by name when the configuration is validated, before anything is computed, saying which key is missing and what produces it.
 
 A model takes **at most one** orbit `trajectory.*`, one `rfi_signal.*`, one `rfi_vis.*` and one `gains.*` component. A second of any of them does not combine with the first: a second RFI signal replaces `rfi_A`, leaving the first one's parameters fitting nothing; a second RFI visibility component adds the RFI into `vis_rfi` again; a second gain replaces `vis_obs`. So each setting of the RFI grid (`n_int_freq`, `time_int_factor`, the RFI pad factors) is given in exactly one place. Astronomical visibility components are the exception: `ast_vis.GPVisAst` and `ast_vis.DiscreteSkyVis` both add into `vis_ast`, and are meant to be combined.
 
@@ -78,6 +78,7 @@ error under `single`, so set `model.precision: double` to use them:
 
 * `trajectory.PhaseCalculationRFIFine`
 * `trajectory.PhaseCalculationRFI`
+* `trajectory.OrbitTimeOffset`
 * `trajectory.OrbitDeviation`
 * `trajectory.NoDragOrbitFine`
 * `trajectory.OrbitFine`
@@ -668,6 +669,17 @@ model:
 * `std_m`: the prior standard deviation of the offset in metres, per axis in the order (radial, in-track, cross-track), or one number for all three. Default `[100, 1000, 300]`, the scale of a LEO TLE's error near its epoch, largest along the track. An offset well beyond it is barely fitted, so widen it when the records are known to be poor.
 * `corr_time_s`: the time in seconds over which the offset stays correlated, per axis or one number, the knee of each axis's power spectrum. `half_duration`, the default, is half the observation.
 * `gamma` (default `5`), `cutoff` (default `1e-6`) and `time_pad_factor` (default `2`): the roll-off past the knee, the relative power below which a mode is dropped, and the padding of the time axis, as for the RFI signal's prior.
+
+### Orbit time offset
+
+`trajectory.OrbitTimeOffset` fits each satellite's time offset along the orbit `trajectory.FixedOrbit` propagates, on the data grid; `trajectory.PhaseCalculationRFI` then forms the phase and the delay polynomial from the moved positions. It runs in double precision only, and ahead of `trajectory.OrbitDeviation` when both are used. See [Analytic RFI visibilities](analytic_rfi_vis.md#orbit-time-offset). Its options:
+
+* `std_s`: the prior standard deviation of the offset in seconds. Default `5`.
+* `rate_std_s_per_hour`: the prior standard deviation of a linear drift of the offset, in seconds per hour about the observation's middle. `null`, the default, fits a constant offset only.
+* `max_offset_s`: how far past each end of the observation, in seconds, the path is tabulated. Default `60`. An offset beyond it extends the end cubic rather than following the orbit.
+* `knot_spacing_s`: the spacing of the tabulated positions and velocities, in seconds. Default `10`, which interpolates a GPS orbit to ~10 µm and a LEO one to ~0.2 mm.
+* `init`: `scan` (the default) starts each satellite at the minimum of the model's loss over a grid of offsets; `zero` starts at the record's own orbit.
+* `scan_range_s` (default `8`), `scan_step_s` (default `0.1`) and `scan_passes` (default `2`): the half-width and step of the scanned offsets and the number of sweeps over the satellites. The range may not exceed `max_offset_s`, nor the step the range. The step should be finer than the offset that moves a satellite by a fringe across the array.
 
 ## Gains
 

@@ -1245,6 +1245,281 @@ class OrbitDeviation(Component):
         }
 
 
+def get_satellite_states(records: list, times_jd, dt_s: float = 0.05) -> Tuple[NDArray, NDArray]:
+    """GCRS positions (m) and velocities (m/s) of satellites at *times_jd*.
+
+    The velocity is the central difference of the positions over ``+-dt_s``
+    rather than Skyfield's own, which differs from the derivative of its GCRS
+    position by ~1e-6 relative -- enough to leave a centimetre in a Hermite
+    path between knots 10 s apart."""
+    times_jd = JulianDate(times_jd)
+    step = secs_to_days(np.array([-dt_s, 0.0, dt_s]))
+    jd3 = (times_jd[:, None] + step[None, :]).ravel()
+    pos = np.asarray(get_satellite_positions(records, jd3)).reshape(len(records), -1, 3, 3)
+    vel = (pos[:, :, 2] - pos[:, :, 0]) / (2 * dt_s)
+    return pos[:, :, 1], vel
+
+
+def hermite_path(t: Array, t0: float, h: float, pos: Array, vel: Array) -> Array:
+    """Cubic Hermite interpolation of one satellite's path at times ``t``.
+
+    ``pos`` and ``vel`` ``(n_knots, 3)`` are the position and velocity at knots
+    ``t0 + k h``. Differentiable in ``t``; outside the knots the end cubic is
+    extended."""
+    n_knots = pos.shape[0]
+    s = (t - t0) / h
+    i = jnp.clip(jnp.floor(s).astype(jnp.int32), 0, n_knots - 2)
+    u = (s - i)[..., None]
+    h00 = (1 + 2 * u) * (1 - u) ** 2
+    h10 = u * (1 - u) ** 2
+    h01 = u**2 * (3 - 2 * u)
+    h11 = u**2 * (u - 1)
+    return h00 * pos[i] + h10 * h * vel[i] + h01 * pos[i + 1] + h11 * h * vel[i + 1]
+
+
+class OrbitTimeOffsetConfig(StrictConfigModel):
+    """Configuration for :class:`OrbitTimeOffset`."""
+
+    std_s: PositiveFloat = Field(
+        default=5.0,
+        description="Prior standard deviation of each satellite's time offset along its orbit, in seconds.",
+    )
+    rate_std_s_per_hour: Optional[PositiveFloat] = Field(
+        default=None,
+        description=(
+            "Prior standard deviation of a linear drift of the offset, in seconds per hour "
+            "about the observation's middle. null fits a constant offset only."
+        ),
+    )
+    max_offset_s: PositiveFloat = Field(
+        default=60.0,
+        description=(
+            "How far past the observation, in seconds, the path is tabulated for the "
+            "offset to reach. Beyond it the end cubic is extended."
+        ),
+    )
+    knot_spacing_s: PositiveFloat = Field(
+        default=10.0,
+        description="Spacing of the tabulated positions and velocities, in seconds.",
+    )
+    init: Literal["scan", "zero"] = Field(
+        default="scan",
+        description=(
+            "Where the fit starts: 'scan' sets each satellite's offset to the minimum "
+            "of the model's loss over a grid of offsets, one satellite at a time with "
+            "the others at their current values, repeated scan_passes times; 'zero' "
+            "starts at the record's own orbit. A gradient fit from zero finds an "
+            "offset of more than a few fringes only by luck."
+        ),
+    )
+    scan_range_s: PositiveFloat = Field(
+        default=8.0,
+        description="Half-width of the scanned offsets, in seconds (at most max_offset_s).",
+    )
+    scan_step_s: PositiveFloat = Field(
+        default=0.1,
+        description=(
+            "Step of the scanned offsets, in seconds: finer than the offset that "
+            "moves a satellite by a fringe on the longest baseline."
+        ),
+    )
+    scan_passes: int = Field(
+        default=2, ge=1,
+        description="Times to sweep the satellites in turn; a second pass corrects the ones a stronger neighbour masked.",
+    )
+
+    @model_validator(mode="after")
+    def _scan_within_reach(self):
+        if self.init == "scan" and self.scan_range_s > self.max_offset_s:
+            raise ValueError(
+                f"scan_range_s ({self.scan_range_s}) is wider than max_offset_s "
+                f"({self.max_offset_s}), past which the path is not tabulated."
+            )
+        if self.init == "scan" and self.scan_step_s > self.scan_range_s:
+            raise ValueError(
+                f"scan_step_s ({self.scan_step_s}) is wider than scan_range_s "
+                f"({self.scan_range_s}), so the scan would try zero alone."
+            )
+        return self
+
+
+class OrbitTimeOffset(Component):
+    """Moves each satellite along its own orbit by a fitted time offset, on the data grid.
+
+    An orbit record's error grows mostly along the track: the satellite is early
+    or late on nearly the right orbit. Over an observation that is close to one
+    time offset ``tau`` per satellite, optionally drifting linearly. This
+    component replaces the upstream ``rfi_xyz_nodes`` ``x(t)`` with
+    ``x(t) + p(t + tau) - p(t)``, where ``p`` is the record's path, tabulated at
+    setup (positions and velocities from Skyfield every ``knot_spacing_s``) and
+    interpolated by cubic Hermite in JAX, so ``tau`` carries a gradient. At zero
+    offset the positions are unchanged exactly. Adding the difference rather
+    than replacing the positions lets it compose with :class:`OrbitDeviation`.
+
+    It runs between ``trajectory.FixedOrbit`` and ``trajectory.PhaseCalculationRFI``.
+    """
+
+    requires_double = True
+    required_inputs = {"rfi_xyz_nodes": ("n_rfi", "n_time", "n_path_nodes", 3)}
+    output_shapes = {
+        "rfi_xyz_nodes": ("n_rfi", "n_time", "n_path_nodes", 3),
+        "rfi_xyz": ("n_rfi", "n_time", 3),
+        "rfi_time_offset_s": ("n_rfi",),
+    }
+    invalidates = ("rfi_phase", "rfi_delay_poly_us")
+    # OrbitDeviation also moves rfi_xyz_nodes, in a frame it builds from the path
+    # it is given, so the two do not commute: the offset along the orbit first.
+    runs_before = ("trajectory.OrbitDeviation",)
+
+    Config = OrbitTimeOffsetConfig
+
+    parameter_shapes = {"rfi_time_offset_base": ("n_rfi",)}
+
+    def setup(self, config):
+        self.require_double(config)
+        try:
+            self.std = float(self.config.std_s)
+            rate = self.config.rate_std_s_per_hour
+            self.rate_std = None if rate is None else float(rate) / 3600.0  # s per s
+            self.parameter_shapes = {"rfi_time_offset_base": ("n_rfi",)}
+            if self.rate_std is not None:
+                self.parameter_shapes["rfi_time_rate_base"] = ("n_rfi",)
+
+            self.n_rfi = config.n_rfi
+            self.n_rfi_real = int(getattr(config, "n_rfi_real", config.n_rfi))
+            self.n_time = config.n_time
+            self.int_time = float(config.int_time)
+            times = np.asarray(config.times, dtype=np.float64)
+            self.times = times - times[0]
+            self.t_mid = 0.5 * (self.times[0] + self.times[-1])
+
+            h = float(self.config.knot_spacing_s)
+            reach = float(self.config.max_offset_s) + self.int_time
+            n_knots = int(np.ceil((self.times[-1] + 2 * reach) / h)) + 1
+            self.knot_t0 = -reach
+            self.knot_h = h
+            knot_secs = self.knot_t0 + h * np.arange(n_knots)
+            times_jd = JulianDate(config.times_jd)
+            knots_jd = (times_jd[:1][:, None] + secs_to_days(knot_secs)[None, :]).ravel()
+            pos, vel = get_satellite_states(config.orbit_records, knots_jd)
+            # Host arrays: under sharding they are split over the sources from
+            # here (RFI_AXIS_NAMES), never held whole on one device.
+            self.knot_pos = pos  # (n_rfi, n_knots, 3)
+            self.knot_vel = vel
+
+            zeros = jnp.zeros((self.n_rfi,))
+            self.init_params = {"rfi_time_offset": zeros}
+            self.init_params_base = {"rfi_time_offset_base": zeros}
+            if self.rate_std is not None:
+                self.init_params["rfi_time_rate"] = zeros
+                self.init_params_base["rfi_time_rate_base"] = zeros
+
+            print("\nOrbit time offset specs")
+            print(f"std (s)          : {self.std}")
+            print(f"rate std (s/h)   : {rate}")
+            print(f"knots            : {n_knots} every {h} s")
+
+            self.state_outputs = {
+                "rfi_xyz_nodes": jnp.zeros((self.n_rfi, self.n_time, 1, 3)),
+                "rfi_xyz": jnp.zeros((self.n_rfi, self.n_time, 3)),
+                "rfi_time_offset_s": zeros,
+            }
+        except Exception as e:
+            raise RuntimeError(f"{self.__class__.__name__} setup failed: {e}")
+
+    def build_set_params(self):
+        n_rfi, has_rate = self.n_rfi, self.rate_std is not None
+
+        def set_params(params):
+            params["rfi_time_offset_base"] = standard_normal("rfi_time_offset_base", (n_rfi,))
+            if has_rate:
+                params["rfi_time_rate_base"] = standard_normal("rfi_time_rate_base", (n_rfi,))
+            return params
+
+        return set_params
+
+    def refine_init(self, init_params, loss):
+        """Scan each real satellite's offset over the model's loss (``init: scan``).
+
+        The grid is ``-scan_range_s .. scan_range_s`` in ``scan_step_s``; each
+        satellite in turn takes the grid point of least loss with the others at
+        their current values, and the sweep is repeated ``scan_passes`` times.
+        A satellite moves only where the loss strictly improves. Every other
+        parameter stays at its initial value, so the scan sees whatever the RFI
+        amplitude starts as: a matched-filter or estimated amplitude carries the
+        fringes it is scanned against, a zero one does not and leaves the offsets
+        where they started. Padded sources are dark and stay at zero. It runs in
+        ``Model``, before ``opt.init_jitter``, which then perturbs the scanned
+        start like any other. The cost is ``scan_passes * n_rfi_real * n_grid``
+        forward evaluations of the loss (322 per satellite at the defaults).
+        """
+        if self.config.init != "scan":
+            return init_params
+        key = "rfi_time_offset_base"
+        step, reach = float(self.config.scan_step_s), float(self.config.scan_range_s)
+        # Inside the range: the last whole step that fits, not a rounded one.
+        n_steps = int(np.floor(reach / step * (1 + 1e-12)))
+        grid = step * np.arange(-n_steps, n_steps + 1)
+        dtype = init_params[key].dtype
+        base = np.asarray(init_params[key], dtype=np.float64).copy()
+
+        def at(b):
+            return float(loss({**init_params, key: jnp.asarray(b, dtype=dtype)}))
+
+        start = current = at(base)
+        for _ in range(self.config.scan_passes):
+            for s in range(self.n_rfi_real):
+                trial = np.repeat(base[None], len(grid), axis=0)
+                trial[:, s] = grid / self.std
+                values = np.array([at(b) for b in trial])
+                best = int(np.nanargmin(values))
+                # Only a strict improvement moves it: where the loss cannot tell
+                # the offsets apart -- a dark source, a zero amplitude -- the
+                # start stays rather than the grid's first point winning a tie.
+                if values[best] < current:
+                    base[s], current = trial[best, s], values[best]
+        print("\nOrbit time offset scan")
+        print(f"offsets (s)      : {np.round(base[: self.n_rfi_real] * self.std, 3).tolist()}")
+        print(f"loss             : {start:.6e} -> {current:.6e}")
+        return {**init_params, key: jnp.asarray(base, dtype=dtype)}
+
+    def build_constants(self):
+        return {"knot_pos": self.knot_pos, "knot_vel": self.knot_vel}
+
+    def build_forward(self):
+        prefix = self.prefix
+        times, int_time, t_mid = self.times, self.int_time, self.t_mid
+        std, rate_std = self.std, self.rate_std
+        t0, h = self.knot_t0, self.knot_h
+
+        def forward(params, state, constants):
+            base = state["rfi_xyz_nodes"]
+            n_rfi, n_time, n_nodes, _ = base.shape
+            node_t = jnp.asarray(times[:, None] + fine_offsets(n_nodes, int_time)[None, :])
+            tau = std * params["rfi_time_offset_base"]  # (n_rfi,)
+            shift = tau[:, None, None] * jnp.ones_like(node_t)[None]
+            if rate_std is not None:
+                rate = rate_std * params["rfi_time_rate_base"]
+                shift = shift + rate[:, None, None] * (node_t - t_mid)[None]
+
+            def one(sh, pos, vel):
+                # One evaluation of both, so equal times round equally and a
+                # zero offset leaves the positions exactly as they were.
+                both = hermite_path(jnp.stack([node_t + sh, node_t]), t0, h, pos, vel)
+                return both[0] - both[1]
+
+            delta = vmap(one)(shift, constants[f"{prefix}/knot_pos"], constants[f"{prefix}/knot_vel"])
+            moved = base + delta
+            return {
+                **state,
+                "rfi_xyz_nodes": moved,
+                "rfi_xyz": moved[:, :, n_nodes // 2],
+                "rfi_time_offset_s": tau,
+            }
+
+        return forward
+
+
 class PhaseCalculationRFIConfig(PathFitConfig):
     """Configuration for :class:`PhaseCalculationRFI`."""
 

@@ -837,6 +837,29 @@ class Model:
 
         self.forward = self.build_forward()
         self.prob_model = self.build_prob_model()
+        self._refine_init(tab_config.vis_obs)
+
+    def _refine_init(self, vis_obs):
+        """Let each component that refines its start do so, against the data."""
+        refiners = [
+            comp for comp in self.components
+            if type(comp).refine_init is not Component.refine_init
+        ]
+        if not refiners:
+            return
+        from numpyro.infer.util import log_density
+
+        prob_model, state, constants = self.prob_model, self.state, self.constants
+
+        @jax.jit
+        def loss(params):
+            log_joint, _ = log_density(
+                prob_model, (vis_obs,), {"state": state, "constants": constants}, params
+            )
+            return -log_joint
+
+        for comp in refiners:
+            self.init_params = comp.refine_init(self.init_params, loss)
 
     def build_forward(self):
         forwards = [comp.build_forward() for comp in self.components]

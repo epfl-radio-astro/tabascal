@@ -9,7 +9,13 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tabascal.components import ComponentOrderError
+from tabascal.components import (
+    BASE_STATE_KEYS,
+    ComponentOrderError,
+    dependency_order,
+    in_tree_components,
+    validate_component_order,
+)
 from tabascal.components.rfi_signal import (
     BaseGPRFI,
     ComplexRFIConstAnt,
@@ -22,11 +28,14 @@ from tabascal.components.trajectory import (
     FixedOrbit,
     FixedOrbitFine,
     OrbitDeviation,
+    OrbitTimeOffset,
     PhaseCalculationRFI,
+    get_satellite_positions,
     ric_basis,
 )
 from tabascal.interferometry import calculate_rfi_vis_blocked
 from tabascal.poly_interp import fine_offsets, interp_tables, monomial_tables
+from tabascal.time import JulianDate, secs_to_days
 from tabascal.schema import ConfigValidationError, validate_config
 from tabascal.write import rfi_vis_per_sat
 from ri_kernels.jax_api import RFIAnalyticVisOp
@@ -609,6 +618,100 @@ class TestDataGridDeviation:
         dev = OrbitDeviation({})
         dev.setup(make_config())
         assert dev.corr_time == [20.0] * 3  # half of the 40 s between the first and last cells
+
+
+@pytest.mark.requires_double
+class TestOrbitTimeOffset:
+
+    @pytest.mark.parametrize("rate", [None, 30.0])
+    def test_moves_each_satellite_along_its_own_orbit(self, rate):
+        """Zero is the orbit exactly; otherwise each node is the record's position at
+        t + tau (+ drift), to the Hermite path's sub-millimetre accuracy, with a gradient."""
+        cfg = make_config(n_rfi=2, n_time=4)
+        # Split dates, as TabConfig holds them: one float JD resolves ~20 us, 15 cm of track.
+        cfg.times_jd = JulianDate(np.full(cfg.n_time, _EPOCH_JD), cfg.times / 86400.0)
+        orbit = trajectory_state(FixedOrbit, cfg)
+        base = orbit["rfi_xyz_nodes"]
+        n_nodes = base.shape[2]
+        off = OrbitTimeOffset({"std_s": 4.0, "rate_std_s_per_hour": rate, "max_offset_s": 20.0})
+        off.setup(cfg)
+        forward, constants = jax.jit(off.build_forward()), make_constants(off)
+        zero = forward(off.init_params_base, {"rfi_xyz_nodes": base}, constants)
+        assert jnp.array_equal(zero["rfi_xyz_nodes"], base)
+
+        params = {k: jnp.array([1.7, -2.3]) for k in off.init_params_base}
+        out = forward(params, {"rfi_xyz_nodes": base}, constants)
+        node_t = (cfg.times[:, None] + fine_offsets(n_nodes, cfg.int_time)).ravel()
+        for s in range(2):
+            shift = 4.0 * params["rfi_time_offset_base"][s]
+            if rate is not None:
+                shift = shift + rate / 3600 * params["rfi_time_rate_base"][s] * (node_t - node_t.mean())
+            jd = (cfg.times_jd[:1][:, None] + secs_to_days(np.asarray(node_t + shift))[None, :]).ravel()
+            want = get_satellite_positions(cfg.orbit_records[s:s + 1], jd)[0]
+            np.testing.assert_allclose(out["rfi_xyz_nodes"][s].reshape(-1, 3), want, atol=1e-3, rtol=0)
+        np.testing.assert_allclose(out["rfi_time_offset_s"], 4.0 * params["rfi_time_offset_base"])
+
+        def path(tau_base):
+            return jnp.sum(forward({**params, "rfi_time_offset_base": tau_base}, {"rfi_xyz_nodes": base}, constants)["rfi_xyz"])
+
+        x, d, h = params["rfi_time_offset_base"], jnp.array([0.6, -0.8]), 1e-4
+        fd = (path(x + h * d) - path(x - h * d)) / (2 * h)
+        np.testing.assert_allclose(jnp.vdot(jax.grad(path)(x), d), fd, rtol=1e-6)
+
+    def test_the_scan_finds_each_offset_in_turn(self):
+        """Against a loss whose satellites interact, the first sweep is pulled off by
+        the other's starting value and the later ones correct it; a padded source
+        stays at zero, and init: zero leaves the start alone."""
+        cfg = make_config(n_rfi=3)
+        cfg.n_rfi_real = 2
+        target = jnp.array([1.3, -3.7])
+
+        def loss(params):
+            d = 2.0 * params["rfi_time_offset_base"][:2] - target
+            return jnp.sum(d**2) + 0.5 * d[0] * d[1]
+
+        def scan(passes):
+            off = OrbitTimeOffset({"std_s": 2.0, "scan_range_s": 5.0, "scan_passes": passes})
+            off.setup(cfg)
+            return 2.0 * np.asarray(off.refine_init(off.init_params_base, jax.jit(loss))["rfi_time_offset_base"])
+
+        assert abs(scan(1)[0] - 1.3) > 0.5
+        np.testing.assert_allclose(scan(3), [1.3, -3.7, 0.0], atol=0.1 + 1e-9)
+        zero = OrbitTimeOffset({"init": "zero"})
+        zero.setup(cfg)
+        assert zero.refine_init(zero.init_params_base, loss) is zero.init_params_base
+
+    def test_the_scan_stays_inside_its_range_and_moves_only_on_a_strict_improvement(self):
+        cfg = make_config(n_rfi=2)
+        tried = []
+
+        def loss(params):
+            tried.append(2.0 * np.asarray(params["rfi_time_offset_base"]))
+            return 2.4e15  # no satellite's offset tells
+
+        off = OrbitTimeOffset({"std_s": 2.0, "max_offset_s": 1.0, "scan_range_s": 1.0, "scan_step_s": 0.6})
+        off.setup(cfg)
+        out = off.refine_init(off.init_params_base, loss)
+        assert not np.any(np.asarray(out["rfi_time_offset_base"]))
+        assert np.abs(np.array(tried)).max() == pytest.approx(0.6)
+
+    @pytest.mark.parametrize("options, match", [
+        ({"scan_range_s": 30.0, "max_offset_s": 20.0}, "wider than max_offset_s"),
+        ({"scan_step_s": 3.0, "scan_range_s": 2.0}, "would try zero alone"),
+    ])
+    def test_a_bad_scan_is_refused(self, options, match):
+        with pytest.raises(ValueError, match=match):
+            OrbitTimeOffset.Config(**options)
+
+    def test_the_offset_along_the_orbit_runs_before_the_ric_deviation(self):
+        """Both rewrite rfi_xyz_nodes and do not commute: listed either way, the offset first."""
+        refs = ["trajectory.FixedOrbit", "trajectory.OrbitDeviation", "trajectory.OrbitTimeOffset",
+                "trajectory.PhaseCalculationRFI"]
+        order = [refs[i] for i in dependency_order([in_tree_components()[r] for r in refs])]
+        assert order.index("trajectory.OrbitTimeOffset") < order.index("trajectory.OrbitDeviation")
+        # A list taken as written, as Model takes an explicit one, is refused instead.
+        with pytest.raises(ComponentOrderError, match=r"\[2\] \(trajectory.OrbitTimeOffset\) must run before"):
+            validate_component_order([in_tree_components()[r]() for r in refs], BASE_STATE_KEYS)
 
 
 class TestDataGridDeviationOrder:
