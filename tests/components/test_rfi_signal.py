@@ -2514,12 +2514,19 @@ class TestRealSignalType:
 
 
 @pytest.mark.parametrize("complex_latent", [True, False])
-def test_a_light_curve_start_is_clipped_to_the_prior_box(complex_latent, capsys):
-    """Latents the prior leaves no width for start at 5 sigma, the rest untouched."""
+def test_a_light_curve_start_zeroes_latents_beyond_the_prior_box(complex_latent, capsys):
+    """Latents the prior leaves no width for start at its mean, the rest untouched.
+
+    The second source sits beyond the box in its widest mode: zeroed it would be
+    gone, with no gradient to come back by, so it is held at the box edge.
+    """
     sigma, mu = jnp.array([2.0, 1e-3, 0.5]), jnp.array([0.0, 0.0, 1.0])
-    base = jnp.array([4.0, -300.0, 1.0])
+    base = jnp.array([[4.0, -300.0, 5.0], [100.0, jnp.nan, 0.125]])
+    expected = jnp.array([[4.0, 0.0, 5.0], [5.0, 0.0, 0.125]])
     if complex_latent:
-        base = base + 1.0j * jnp.array([-7.0, 2.0, 0.0])
+        base = base + 1.0j * jnp.array([[-1.0, 2.0, -7.0], [0.0, 0.0, 0.0]])
+        expected = expected + 1.0j * jnp.array([[-1.0, 2.0, 0.0], [0.0, 0.0, 0.0]])
+    base, expected = base[:, None, None], expected[:, None, None]
     estimate = sigma * base + mu
     comp = SimpleNamespace(
         sigma_rfi_k=sigma,
@@ -2534,12 +2541,12 @@ def test_a_light_curve_start_is_clipped_to_the_prior_box(complex_latent, capsys)
 
     ComplexRFIVarAntFine.set_init_from_light_curves(comp, None)
 
-    expected = jnp.array([4.0, -5.0, 1.0])
     if complex_latent:
-        expected = expected + 1.0j * jnp.array([-5.0, 2.0, 0.0])
         np.testing.assert_allclose(comp.init_params_base["rfi_k_i_base"], expected.imag)
     np.testing.assert_allclose(comp.init_params_base["rfi_k_r_base"], expected.real)
     np.testing.assert_allclose(comp.init_rfi_k, sigma * expected + mu)
     # The estimate may be the memoised one a prior mean shares: it is not written to.
     np.testing.assert_allclose(estimate, sigma * base + mu)
-    assert "clipped to 5 prior sigma" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"RFI start: {2 if complex_latent else 1} of {base.size} latents" in out
+    assert "source(s) [1] lie mostly beyond 5 prior sigma" in out

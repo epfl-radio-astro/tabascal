@@ -484,9 +484,11 @@ _LATENT_POWER = 2.0
 _LATENT_POWER_BY_TYPE = {"complex": _LATENT_POWER, "real": 1.0}
 
 #: Starts seeded from a light curve, and how far from the prior mean, in prior
-#: standard deviations, each of their latents may begin.
+#: standard deviations, a latent of theirs may begin before it is zeroed.
 _LIGHT_CURVE_INITS = ("est", "matched-filter")
 _INIT_CLIP_SIGMA = 5.0
+#: Share of a source's start power that zeroing must leave for it to be zeroed.
+_INIT_CLIP_KEEP = 0.5
 
 
 def _latent_base(params: Dict, signal_type: str) -> Array:
@@ -908,27 +910,52 @@ class BaseGPRFI(Component):
         )
 
     def _clip_init_base(self):
-        """Hold a light-curve start within ``_INIT_CLIP_SIGMA`` of the prior.
+        """Start at the prior mean each latent beyond ``_INIT_CLIP_SIGMA``.
 
         A measured light curve carries noise in every mode, while the prior
         leaves the fast ones almost no width. Their latents then start hundreds
         of sigma out, where the prior term outweighs the likelihood and the
-        optimiser spends its steps pulling them back. Clipping each latent to
-        the prior's box changes the starting signal by at most the excess over
-        a width that was negligible to begin with, and leaves a mode the prior
-        does allow where the light curve put it.
+        optimiser spends its steps pulling them back. A latent that far out is
+        one the prior does not allow, so it starts at zero, the prior mean,
+        rather than at the edge of the box: an edge full of such latents is
+        still a start the prior counts against, and one a second-order step
+        over-corrects. A mode the prior does allow stays where the light curve
+        put it. A source that would lose most of its power this way is clamped
+        to the box instead.
         """
         base = self.init_rfi_k_base
-        clip = lambda x: jnp.clip(x, -_INIT_CLIP_SIGMA, _INIT_CLIP_SIGMA)
-        clipped = clip(base.real) + 1.0j * clip(base.imag) if jnp.iscomplexobj(base) else clip(base)
-        n_clipped = int(jnp.sum((clipped != base) & jnp.isfinite(base)))
-        if n_clipped:
+        by_part = lambda f, x: f(x.real) + 1.0j * f(x.imag) if jnp.iscomplexobj(x) else f(x)
+        inside = lambda x: jnp.abs(x) <= _INIT_CLIP_SIGMA
+        # A non-finite latent is outside the box wherever it sits.
+        zeroed = by_part(lambda x: jnp.where(inside(x), x, 0.0), base)
+        clamped = by_part(
+            lambda x: jnp.clip(jnp.where(jnp.isfinite(x), x, 0.0), -_INIT_CLIP_SIGMA, _INIT_CLIP_SIGMA),
+            base,
+        )
+        signal = lambda b: self.forward_transform(b, self.sigma_rfi_k, self.mu_rfi_k)
+        power = lambda b: jnp.sum(jnp.abs(signal(b)) ** 2, axis=tuple(range(1, base.ndim)))
+        # Where the prior is too narrow for the source itself, zeroing would take
+        # the source with it, and a source at zero has no gradient to return by:
+        # the visibility is quadratic in the amplitude. Those keep the box edge.
+        lost = power(zeroed) < _INIT_CLIP_KEEP * power(clamped)
+        if bool(jnp.any(lost)):
             print(
-                f"RFI start: {n_clipped} of {base.size} latents "
-                f"({100 * n_clipped / base.size:.1f}%) clipped to {_INIT_CLIP_SIGMA:g} prior sigma"
+                f"RFI start: source(s) {np.flatnonzero(np.asarray(lost)).tolist()} lie mostly beyond "
+                f"{_INIT_CLIP_SIGMA:g} prior sigma, so the prior (std_jy) is too narrow for them; "
+                "their latents start at the edge of that range instead of the prior mean"
             )
-            self.init_rfi_k_base = clipped
-            self.init_rfi_k = self.forward_transform(clipped, self.sigma_rfi_k, self.mu_rfi_k)
+        start = jnp.where(lost.reshape((-1,) + (1,) * (base.ndim - 1)), clamped, zeroed)
+        moved = (start != base) | ~jnp.isfinite(base)
+        n_zeroed = int(jnp.sum(moved & ~lost.reshape((-1,) + (1,) * (base.ndim - 1))))
+        if n_zeroed:
+            print(
+                f"RFI start: {n_zeroed} of {base.size} latents "
+                f"({100 * n_zeroed / base.size:.1f}%) beyond {_INIT_CLIP_SIGMA:g} prior sigma "
+                "start at the prior mean"
+            )
+        if bool(jnp.any(moved)):
+            self.init_rfi_k_base = start
+            self.init_rfi_k = signal(start)
 
     def set_init_from_light_curves(self, light_curves):
         """Start from per-source light curves ``(n_rfi_real, n_freq, n_time)``."""
