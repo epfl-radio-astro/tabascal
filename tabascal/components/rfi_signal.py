@@ -483,6 +483,11 @@ _LATENT_POWER = 2.0
 #: rather than ``sqrt(2)``.
 _LATENT_POWER_BY_TYPE = {"complex": _LATENT_POWER, "real": 1.0}
 
+#: Starts seeded from a light curve, and how far from the prior mean, in prior
+#: standard deviations, each of their latents may begin.
+_LIGHT_CURVE_INITS = ("est", "matched-filter")
+_INIT_CLIP_SIGMA = 5.0
+
 
 def _latent_base(params: Dict, signal_type: str) -> Array:
     """The latent base coefficients from the fitted parameters.
@@ -892,18 +897,43 @@ class BaseGPRFI(Component):
 
         return self._mf_rfi_k
 
-    def _finish_init(self):
+    def _finish_init(self, clip: bool = False):
         self.init_rfi_k_base = self.inv_transform(self.init_rfi_k, self.sigma_rfi_k, self.mu_rfi_k)
+        if clip:
+            self._clip_init_base()
 
         self.init_params = _latent_params(self.init_rfi_k, self.signal_type)
         self.init_params_base = _latent_params(
             self.init_rfi_k_base, self.signal_type, suffix="_base"
         )
 
+    def _clip_init_base(self):
+        """Hold a light-curve start within ``_INIT_CLIP_SIGMA`` of the prior.
+
+        A measured light curve carries noise in every mode, while the prior
+        leaves the fast ones almost no width. Their latents then start hundreds
+        of sigma out, where the prior term outweighs the likelihood and the
+        optimiser spends its steps pulling them back. Clipping each latent to
+        the prior's box changes the starting signal by at most the excess over
+        a width that was negligible to begin with, and leaves a mode the prior
+        does allow where the light curve put it.
+        """
+        base = self.init_rfi_k_base
+        clip = lambda x: jnp.clip(x, -_INIT_CLIP_SIGMA, _INIT_CLIP_SIGMA)
+        clipped = clip(base.real) + 1.0j * clip(base.imag) if jnp.iscomplexobj(base) else clip(base)
+        n_clipped = int(jnp.sum((clipped != base) & jnp.isfinite(base)))
+        if n_clipped:
+            print(
+                f"RFI start: {n_clipped} of {base.size} latents "
+                f"({100 * n_clipped / base.size:.1f}%) clipped to {_INIT_CLIP_SIGMA:g} prior sigma"
+            )
+            self.init_rfi_k_base = clipped
+            self.init_rfi_k = self.forward_transform(clipped, self.sigma_rfi_k, self.mu_rfi_k)
+
     def set_init_from_light_curves(self, light_curves):
         """Start from per-source light curves ``(n_rfi_real, n_freq, n_time)``."""
         self.init_rfi_k = self._rfi_k_from_light_curves(light_curves)
-        self._finish_init()
+        self._finish_init(clip=True)
 
     def _mask_dummy_rfi(self, arr: Array) -> Array:
         """Zero the padded (dark dummy) rows of an (n_rfi, ...) array; no-op unpadded."""
@@ -1264,7 +1294,7 @@ class ComplexRFIVarAntFine(BaseGPRFI):
         else:
             raise ValueError(f"Provided init type: {init_type} is not valid. Choose from (prior, est, matched-filter, linear-solve, truth, zeros, ones, sample).")
 
-        self._finish_init()
+        self._finish_init(clip=init_type in _LIGHT_CURVE_INITS)
 
     def _validate_dimensions(self):
         """Ensure all setup operations completed successfully"""
@@ -1584,7 +1614,7 @@ class ComplexRFIConstAntFine(BaseGPRFI):
         else:
             raise ValueError(f"Provided init type: {init_type} is not valid. Choose from (prior, est, matched-filter, linear-solve, truth, zeros, ones, sample).")
 
-        self._finish_init()
+        self._finish_init(clip=init_type in _LIGHT_CURVE_INITS)
 
     def _validate_dimensions(self):
         """Ensure all setup operations completed successfully"""
