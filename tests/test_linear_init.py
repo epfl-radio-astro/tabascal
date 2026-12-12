@@ -12,7 +12,7 @@ from tabascal.components.ast_vis import GPVisAst
 from tabascal.components.gains import UnitaryGains
 from tabascal.components.rfi_vis import AnalyticVis
 from tabascal.components.trajectory import FixedOrbit
-from tabascal.linear_init import Kernel, apply_linear_init, intensity, prior_sqrt, sky_modes
+from tabascal.linear_init import Kernel, apply_linear_init, intensity, prior_sqrt, sky_lags, sky_modes
 
 from .components.test_analytic_route import _build_comp, make_config
 
@@ -25,21 +25,28 @@ def double():
         yield
 
 
-@pytest.fixture(params=[(N_K, 1.0), (3, 1e-4)], ids=["more-modes-than-times", "fewer-modes-high-snr"])
+@pytest.fixture(
+    params=[(N_K, 1.0, False), (3, 1e-4, False), (N_K, 1.0, True)],
+    ids=["more-modes-than-times", "fewer-modes-high-snr", "stationary-sky"],
+)
 def problem(request, double):
     """Data, flags, noise and a sky prior on the analytic-route mock's baselines."""
-    N_K, noise_scale = request.param
+    N_K, noise_scale, stationary = request.param
     rng = np.random.default_rng(0)
     n_bl = N_ANT * (N_ANT - 1) // 2
     cplx = lambda *shape: rng.normal(size=shape) + 1j * rng.normal(size=shape)
     E1 = np.exp(2j * np.pi * rng.uniform(size=(N_K, N_TIME)))
+    if stationary:  # one exponential per mode, as the sky's own transform gives
+        E1 = 0.7 * np.exp(2j * np.pi * rng.uniform(size=(N_K, 1)) * np.arange(N_TIME))
+    lags = sky_lags(E1)
+    assert (lags is not None) == stationary
     e0 = np.exp(2j * np.pi * rng.uniform(size=N_FREQ))
     flags = rng.uniform(size=(n_bl, N_FREQ, N_TIME)) < 0.2
     flags[0, :, 2] = True  # a time with no data on one baseline
     return dict(
         resid=cplx(n_bl, N_FREQ, N_TIME), flags=flags,
         noise=noise_scale * rng.uniform(0.5, 2.0, size=(n_bl, N_FREQ, N_TIME)),
-        sigma2=rng.uniform(0.1, 3.0, size=(n_bl, N_K)), e0=e0, E1=E1,
+        sigma2=rng.uniform(0.1, 3.0, size=(n_bl, N_K)), e0=e0, E1=E1, lags=lags,
     )
 
 
@@ -52,7 +59,7 @@ def sky_design(p, b):
 
 def test_sky_modes_are_the_dense_map(problem):
     p = problem
-    modes = np.asarray(sky_modes(*(jnp.asarray(p[k]) for k in ("resid", "flags", "noise", "sigma2", "e0", "E1"))))
+    modes = np.asarray(sky_modes(*(jnp.asarray(p[k]) for k in ("resid", "flags", "noise", "sigma2", "e0", "E1")), p["lags"]))
     for b in range(len(modes)):
         A, w = sky_design(p, b)
         z = np.linalg.solve(A.conj().T @ (w[:, None] * A) + np.eye(A.shape[1]), A.conj().T @ (w * p["resid"][b].ravel()))
@@ -73,12 +80,20 @@ def test_intensity_is_the_dense_joint_map(problem):
               jnp.asarray(av.start_time, jnp.int32), f64(av.dnu_mhz), f64(av.int_time), f64(av.freq_mhz))
     kernel = Kernel(RFIAnalyticVisOp, N_ANT, cfg.a1, cfg.a2, f64(consts["rfi_phase"]),
                     f64(consts["rfi_delay_poly_us"]), tables, av.options, jnp.asarray(mask))
+    # The template against the kernel's own form, 4 H(x, y) = sum_n i^n H(x + i^n y, x + i^n y).
+    rng = np.random.default_rng(1)
+    S0 = rng.normal(size=(N_FREQ, N_TIME)) + 1j * rng.normal(size=(N_FREQ, N_TIME))
+    op = RFIAnalyticVisOp(N_ANT, cfg.a1, cfg.a2)
+    F = lambda A: op.eval(jnp.broadcast_to(A, (N_ANT, 1, N_FREQ, N_TIME)), kernel.phase[:N_ANT, :1],
+                          kernel.delay[:N_ANT, :1], *tables, **av.options)
+    np.testing.assert_allclose(kernel.template(slice(None), S0, 0),
+                               0.25 * sum(1j**n * F(jnp.asarray(S0) + 1j**n) for n in range(4)), rtol=1e-12)
     Bf = prior_sqrt(N_FREQ, 1e6, 2e6, 3)
     Bt = prior_sqrt(N_TIME, 8.0, 20.0, 3)
     amp = 5.0
 
     S = intensity(p["resid"], p["flags"], p["noise"], p["sigma2"], jnp.asarray(p["e0"]), jnp.asarray(p["E1"]),
-                  kernel, Bf, Bt, amp, block=4)
+                  kernel, Bf, Bt, amp, block=4, lags=p["lags"])
 
     # The same problem with every unknown kept: T from one unit intensity at a time.
     n_bl, n_cell = len(p["resid"]), N_FREQ * N_TIME
