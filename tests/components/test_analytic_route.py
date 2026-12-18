@@ -344,8 +344,12 @@ class TestAnalyticVis:
         for got, expected in zip(pullback(cot), dense_pullback(cot)):
             assert rel_err(got, expected) < tol
 
+    @pytest.mark.parametrize("real, complex_", [
+        (jnp.float32, jnp.complex64),
+        pytest.param(jnp.float64, jnp.complex128, marks=pytest.mark.requires_double),
+    ])
     @pytest.mark.parametrize("cut", [False, True])
-    def test_fp32_passes_elevation_and_full_band_to_one_call(self, monkeypatch, cut):
+    def test_passes_elevation_and_full_band_to_one_call(self, monkeypatch, cut, real, complex_):
         cfg, state = op_case()
         elevation = np.array([[True, True, False, True, False], [False, True, True, False, True]])
         cfg.rfi_mask = elevation if cut else None
@@ -356,13 +360,35 @@ class TestAnalyticVis:
             return jnp.zeros((cfg.n_bl, cfg.n_freq, cfg.n_time), amp.dtype)
 
         monkeypatch.setattr(RFIAnalyticVisOp, "eval", evaluate)
-        analytic_call(cfg, state)(state["rfi_A"].astype(jnp.complex64),
-                                  state["rfi_phase"].astype(jnp.float32))
+        analytic_call(cfg, state)(state["rfi_A"].astype(complex_),
+                                  state["rfi_phase"].astype(real))
         [(sources, time_mask, freq_mask)] = calls
         assert sources == 2
         assert time_mask.dtype == freq_mask.dtype == jnp.bool_
         np.testing.assert_array_equal(time_mask, elevation if cut else np.ones_like(elevation))
         np.testing.assert_array_equal(freq_mask, np.ones(cfg.n_freq, bool))
+
+    @pytest.mark.requires_double
+    def test_fp32_only_masks_scan_double_precision_sources(self, monkeypatch):
+        """A release that accepts the mask keywords but predates mask_dtypes takes
+        them in single precision only, so double precision keeps one call per source."""
+        cfg, state = op_case()
+        cfg.rfi_mask = np.array([[True, True, False, True, False], [False, True, True, False, True]])
+        calls = []
+
+        def evaluate(op, amp, phase, delay, *tables, time_mask=None, freq_mask=None, **options):
+            calls.append((amp.shape[1], time_mask is None and freq_mask is None))
+            return jnp.zeros((cfg.n_bl, cfg.n_freq, cfg.n_time), amp.dtype)
+
+        monkeypatch.setattr(RFIAnalyticVisOp, "eval", evaluate)
+        monkeypatch.delattr(RFIAnalyticVisOp, "mask_dtypes", raising=False)
+        call = analytic_call(cfg, state)
+        jax.make_jaxpr(call)(state["rfi_A"].astype(jnp.complex128),
+                             state["rfi_phase"].astype(jnp.float64))
+        assert calls == [(1, True)]  # traced once inside the per-source scan
+        calls.clear()
+        call(state["rfi_A"].astype(jnp.complex64), state["rfi_phase"].astype(jnp.float32))
+        assert calls == [(2, False)]
 
     def test_each_source_is_masked_after_interpolation(self, working_precision):
         """Source 0 in view in two windows, one a single cell; source 1 throughout. A

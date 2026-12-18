@@ -481,8 +481,9 @@ class AnalyticVis(Component):
 
     The kernel differentiates the signal, the phase and the delay; the interval
     and the tables are constants. With ``FixedOrbit`` the phase and the delay
-    are constants too, and the signal-only kernels run. In single precision,
-    mask-aware kernels integrate the visible sources in one call per shard.
+    are constants too, and the signal-only kernels run. With mask-aware kernels
+    for the working precision, the visible sources are integrated in one call
+    per shard.
     All frequency channels are active. See ``docs/analytic_rfi_vis.md``.
     """
 
@@ -574,8 +575,13 @@ class AnalyticVis(Component):
         prefix = self.prefix
         op, options, n_bl = self._op, self.options, self.n_bl
         masked = self.rfi_mask is not None
-        # Older supported ri-kernels releases accept neither mask keyword.
-        native_masks = {"time_mask", "freq_mask"} <= signature(op.eval).parameters.keys()
+        # The real dtypes whose kernels take the masks. Older supported
+        # ri-kernels releases accept neither keyword, and the first ones that
+        # do accept them in single precision only.
+        if {"time_mask", "freq_mask"} <= signature(op.eval).parameters.keys():
+            mask_dtypes = getattr(op, "mask_dtypes", (np.dtype(np.float32),))
+        else:
+            mask_dtypes = ()
 
         def forward(params, state, constants):
             real = [
@@ -598,7 +604,7 @@ class AnalyticVis(Component):
                     w_freq, start_freq, g_time, start_time, dnu_mhz, int_time, freq_mhz,
                     **options, **masks,
                 )
-                if native_masks and dtype == jnp.float32:
+                if dtype in mask_dtypes:
                     time_mask = mask[0] if mask else jnp.ones((rfi_A.shape[0], rfi_A.shape[-1]), bool)
                     return vis(rfi_A, rfi_phase, rfi_delay, time_mask=time_mask,
                                freq_mask=jnp.ones((w_freq.shape[0],), bool))
