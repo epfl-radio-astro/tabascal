@@ -313,7 +313,7 @@ def print_truth_metrics(pred: dict, truth: dict, tab_config, point: str):
 
     Absolute values carry the quantity's unit (Jy for visibilities; gains are dimensionless);
     ``/noise`` and ``/signal`` columns are dimensionless ratios. Noise normalisation is
-    omitted for gains. ``point`` is e.g. ``"init"`` or ``"opt"``.
+    omitted for gains, and ``/signal`` for a truth that is zero everywhere. ``point`` is e.g. ``"init"`` or ``"opt"``.
     """
     # Aggregate metrics (RMSE, bias) are already reduced over every baseline and
     # channel, so they normalise against the one representative noise rather than
@@ -367,7 +367,10 @@ def print_truth_metrics(pred: dict, truth: dict, tab_config, point: str):
             parts = [f"{name}  {value:.3e}{u}"]
             if use_noise:
                 parts.append(f"/noise {value / noise:.3e}")
-            parts.append(f"/signal {value / signal:.3e}")
+            # No signal to be relative to where the truth is zero everywhere,
+            # as the RFI of an RFI-free simulation is.
+            if signal > 0:
+                parts.append(f"/signal {value / signal:.3e}")
             return "  ".join(parts) + tail
 
         print(f"  {label} | " + row("RMSE", r))
@@ -700,6 +703,9 @@ def _predict(prob_model, n_rfi, key, params, obs_data, state, constants, vis_obs
     pred = Predictive(
         model=prob_model,
         posterior_samples=tree_map(lambda x: x[None], params),
+        # Said outright rather than read off the parameters: a model that fits
+        # nothing (a fixed sky under unit gains) has none to read it from.
+        num_samples=1,
         batch_ndims=1,
     )(key, obs_data=obs_data, state=state, constants=constants)
     pred.pop("obs", None)

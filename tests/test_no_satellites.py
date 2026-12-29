@@ -67,3 +67,23 @@ def test_rfi_sampling_estimate_does_not_touch_the_satellite_path():
         assert not hasattr(config, attribute), (
             f"the satellite-free path read {attribute!r}; it should have returned first"
         )
+
+
+def test_a_model_with_no_parameters_is_predicted():
+    """A fixed sky under unit gains fits nothing, and still has a prediction."""
+    import jax.numpy as jnp
+    import numpyro
+    from jax import random
+
+    from tabascal.tab_tools import _predict
+
+    def prob_model(obs_data=None, state=None, constants=None):
+        numpyro.deterministic("vis_obs", state["vis_obs"])
+
+    vis = jnp.ones((2, 1, 3), dtype=complex)
+    pred, rchi2 = _predict(
+        prob_model, 0, random.PRNGKey(0), {}, None, {"vis_obs": vis}, {},
+        vis, 1.0, jnp.zeros(vis.shape, dtype=bool),
+    )
+    assert pred["vis_obs"].shape == (1,) + vis.shape
+    assert float(rchi2) == 0.0
