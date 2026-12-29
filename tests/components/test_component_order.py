@@ -181,6 +181,7 @@ class TestWrongOrder:
         assert "listed after" in message
 
 
+
 class TestValidLists:
     """Working combinations must keep working -- no false positives."""
 
@@ -225,6 +226,18 @@ class TestValidLists:
                     "gains.UnitaryGains",
                 ],
                 id="gp-plus-fixed-sky",
+            ),
+            pytest.param(
+                [
+                    "trajectory.NoDragOrbitFine",
+                    "trajectory.OrbitDeviationFine",
+                    "trajectory.PhaseCalculationRFIFine",
+                    "rfi_signal.ComplexRFIVarAntFine",
+                    "rfi_vis.RiemannVisFine",
+                    "ast_vis.GPVisAst",
+                    "gains.UnitaryGains",
+                ],
+                id="orbit-deviation",
             ),
         ],
     )
@@ -287,7 +300,8 @@ EXPECTED_LOCATIONS = {
     "examples/tab_target.yaml": 1,
     "tests/data/tab_target.yaml": 1,
     "docs/analytic_rfi_vis.md": 1,
-    "docs/config.md": 9,
+    "docs/components/trajectory.md": 1,
+    "docs/config.md": 10,
     "docs/kernels.md": 1,
 }
 
@@ -631,6 +645,30 @@ def test_accumulators_keep_their_listed_order():
     refs = _sorted_refs([sky, "ast_vis.GPVisAst", "ast_vis.DiscreteSkyVis", "gains.UnitaryGains"])
 
     assert refs.index("ast_vis.GPVisAst") < refs.index("ast_vis.DiscreteSkyVis")
+
+
+def test_a_phase_left_stale_by_an_orbit_deviation_is_refused():
+    """FixedOrbitFine's own phase is of the undeviated orbit: a phase calculation must run
+    after the deviation, and the sort puts it there however the list is written."""
+    from tabascal.schema import ConfigValidationError
+
+    listed = [
+        "rfi_vis.RiemannVisFine", "trajectory.OrbitDeviationFine", "gains.UnitaryGains",
+        "rfi_signal.ComplexRFIVarAntFine", "trajectory.FixedOrbitFine",
+    ]
+    with pytest.raises(ConfigValidationError, match="leaves stale") as exc:
+        _sorted_refs(listed, precision="double")
+    assert "model.components[0] 'rfi_vis.RiemannVisFine'" in str(exc.value)
+    assert "Add 'trajectory.PhaseCalculationRFIFine'" in str(exc.value)
+    # Nothing reads it, but the model records rfi_phase.
+    unread = [r for r in listed if r != "rfi_vis.RiemannVisFine"]
+    with pytest.raises(ConfigValidationError, match="The model records the model state key 'rfi_phase'"):
+        _sorted_refs(unread, precision="double")
+
+    refs = _sorted_refs(listed + ["trajectory.PhaseCalculationRFIFine"], precision="double")
+    order = ["trajectory.FixedOrbitFine", "trajectory.OrbitDeviationFine",
+             "trajectory.PhaseCalculationRFIFine", "rfi_vis.RiemannVisFine"]
+    assert [refs.index(r) for r in order] == sorted(refs.index(r) for r in order)
 
 
 def test_a_missing_producer_is_still_named():
