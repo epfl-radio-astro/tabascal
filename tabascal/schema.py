@@ -759,10 +759,82 @@ HALF_BAND = "half_band"
 HALF_DURATION = "half_duration"
 
 
+class SatelliteGPConfig(StrictConfigModel):
+    """One satellite's own prior under ``rfi_signal`` ``per_satellite``.
+
+    Any of the four covariance keys; one left out, or null, takes the
+    component's value, resolved as it is for every other satellite.
+    """
+
+    std_jy: Optional[PositiveFloat] = Field(
+        default=None,
+        description=(
+            "Width of this satellite's prior, in Jy (rms|V|), a positive number. "
+            "Left out, the component's std_jy. 'data' and 'max_vis' are refused "
+            "here: they measure the whole observation."
+        ),
+    )
+    corr_freq_hz: Optional[PositiveFloat] = Field(
+        default=None,
+        description=(
+            "Bandwidth, in Hz, over which this satellite's signal stays correlated. "
+            "Left out, the component's corr_freq_hz."
+        ),
+    )
+    corr_time_s: Optional[PositiveFloat] = Field(
+        default=None,
+        description=(
+            "Time, in seconds, over which this satellite's signal stays correlated. "
+            "Left out, the component's corr_time_s."
+        ),
+    )
+    gammas: Optional[PositivePair] = Field(
+        default=None,
+        description=(
+            "Roll-off exponents past the knee on the (frequency, time) axes for this "
+            "satellite. Left out, the component's gammas."
+        ),
+    )
+
+    @field_validator("std_jy", mode="before")
+    @classmethod
+    def _a_number_only(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            raise ValueError(
+                f"{value!r} measures the whole observation and has no reading "
+                "for one satellite. Give a number, or leave the key out to take the "
+                "component's std_jy."
+            )
+        return value
+
+
+def _normalise_per_satellite(value: Any) -> dict:
+    """``per_satellite`` keyed by NORAD ID, however the ID was spelled."""
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError(
+            "per_satellite must be a mapping of NORAD ID to that satellite's own "
+            f"std_jy, corr_freq_hz, corr_time_s and gammas, got {value!r}"
+        )
+    out: dict = {}
+    for key, entry in value.items():
+        nid = _as_norad_id(key, "per_satellite key")
+        if nid in out:
+            raise ValueError(
+                f"per_satellite names satellite {nid} twice: {key!r} spells an ID "
+                "that is already there"
+            )
+        out[nid] = {} if entry is None else entry
+    return out
+
+
 class RFIGPConfig(FourierGPConfig):
     """Configuration shared by all GP-based RFI signal components."""
 
     _std_named: ClassVar[Tuple[str, ...]] = ("data", MAX_VIS)
+
+    null_is_none: ClassVar[FrozenSet[str]] = frozenset({"per_satellite"})
 
     std_jy: Union[PositiveFloat, Literal["data", "max_vis"]] = Field(
         default="data",
@@ -815,6 +887,22 @@ class RFIGPConfig(FourierGPConfig):
         ),
         json_schema_extra={"input_path": True},
     )
+    per_satellite: dict[int, SatelliteGPConfig] = Field(
+        default_factory=dict,
+        description=(
+            "A satellite's own std_jy, corr_freq_hz, corr_time_s and gammas, keyed on "
+            "its NORAD ID (an integer, or that integer as a string): any of them, the "
+            "rest taking the component's values. Every ID must be one of the "
+            "trajectory component's satellites. Each satellite's spectrum is cut on "
+            "its own and the shared latent grid is the box around every cut; a "
+            "satellite's modes outside its own cut carry no power."
+        ),
+    )
+
+    @field_validator("per_satellite", mode="before")
+    @classmethod
+    def _per_satellite_by_norad_id(cls, value: Any) -> dict:
+        return _normalise_per_satellite(value)
 
     @field_validator("init", "mean", mode="before")
     @classmethod

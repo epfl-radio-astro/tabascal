@@ -522,6 +522,23 @@ The remaining parameters on `rfi_signal.*`, `trajectory.*`, and `rfi_vis.*` are:
   * `corr_time_s`: the time, in seconds, over which the RFI signal stays correlated, setting the knee along the time axis. `half_duration` is half the observation. It is given as a time where the astronomical block asks for `fov_deg`, because an emitter's coherence time is a property of the emitter, while a sky source's is its fringe rate — a consequence of how far off axis it sits rather than a number to pick.
   * `gammas`: the roll-off exponent on the frequency and time axes, in that order. Defaults to `[5, 5]` on every `rfi_signal.*` component, matching `ast_vis.GPVisAst`.
 
+* `per_satellite` (on `rfi_signal.*`): a satellite's own prior, keyed on its NORAD ID. Each entry is a mapping of `std_jy`, `corr_freq_hz`, `corr_time_s` and `gammas` — any of them — and a key it leaves out takes the component's value, resolved as above (`data`, `max_vis`, `half_band` and `half_duration` included). A GNSS satellite whose carrier is stable over the whole scan and a Starlink one whose beam sweeps through in seconds do not want the same `corr_time_s`, and the brightest satellite in the field does not want the width measured for the rest:
+
+  ```yaml
+  - rfi_signal.ComplexRFIVarAntFine:
+      std_jy: 20
+      corr_time_s: 24
+      per_satellite:
+        45854: {std_jy: 200, corr_time_s: 5}
+        20452: {gammas: [3, 3]}
+  ```
+
+  `std_jy` is a number here, never `data` or `max_vis`: those measure the whole observation and have no reading for one satellite, so they are refused by name. An ID is an integer or that integer as a string, and every one must be among the run's satellites (the trajectory component's `norad_ids`, or the file or `-np` that overrides it): an entry for a satellite that is not there is refused rather than kept for a run that might one day include it. Under device sharding the padded dummy rows repeat the last real satellite's ID and so take its block, which changes nothing: they are masked dark whatever their prior.
+
+  Every source is fitted on **one latent grid**, since the RFI parameters are one array. Each satellite's spectrum is cut on its own, exactly as it would be if it were the only one, and the grid is the smallest box of modes that holds every one of those cuts. A satellite's modes outside its own cut are not its parameters: its prior width there is exactly zero, its prior mean and every initial value are zeroed there, and the forward reads zero there whatever the fitted coefficient does. The run prints each satellite's resolved block and the size of its own cut beside the shared `(n_k_fq, n_k_tm)`, which is the grid's. The parameter count is the grid's, so two satellites with very different scales fit more coefficients between them than either would alone, and the ones outside a satellite's cut cost gradient evaluations without moving anything. `cutoff`, the padding and `signal_type` stay shared.
+
+  One thing to know about `opt.init_jitter`'s `relative` scale: it is measured over a parameter's whole real-source block, so coefficients outside a satellite's cut, which start at zero, are counted in that rms and perturbed along with the rest to no effect. The jitter on the live coefficients is a little smaller than the same setting would give on a shared prior.
+
 * `cutoff` (on `rfi_signal.*`): the relative power below which a k-mode is dropped from the latent grid. It therefore sets the number of fitted RFI parameters, which the run prints as `(n_k_fq, n_k_tm)` beside the resolved values — and nothing about what the prior believes, since the spectrum is normalised to `std_jy` after the cut. It is relative to the largest mode on each axis, so it must be below `1` — at `1` every mode is cut and nothing is left to fit. Below 1 is necessary rather than sufficient: a value near enough to 1 to round to it in the working precision cuts everything too, which the run refuses with a message naming the cutoff rather than a shape error from inside the transform. Defaults to `1e-6` on every `rfi_signal.*` component, matching `ast_vis.GPVisAst`.
 
 * `min_elevation_deg` (on `trajectory.*`): Elevation in degrees below which a satellite's RFI signal is held at zero, so it is only modelled while it is up. The default is `0`, which masks a satellite exactly while it is below the geometric horizon. Set it to `null` to disable masking entirely and model every satellite over the whole observation.
