@@ -51,11 +51,11 @@ class GPVisAstConfig(FourierGPConfig):
             "number, or null for a single block over all baselines."
         ),
     )
-    init: Literal["sample", "prior", "data", "zeros", "truth"] = Field(
+    init: Literal["sample", "prior", "data", "zeros", "truth", "linear-solve"] = Field(
         default="prior",
         description=(
             "Initial astronomical visibility parameters: 'sample', 'prior', 'data', "
-            "'zeros', or 'truth' (requires tab-sim zarr)."
+            "'zeros', 'truth' (requires tab-sim zarr), or 'linear-solve'."
         ),
     )
     mean: Literal["zeros", "data"] = Field(
@@ -832,6 +832,10 @@ class GPVisAst(Component):
         elif init_type == "prior":
             print("Using prior mean for AST init")
             self.init_ast_k = self.mu_ast_k
+        elif init_type == "linear-solve":
+            # Solved by tabascal.linear_init once every component is set up.
+            print("Using a linear solve for AST init")
+            self.init_ast_k = self.mu_ast_k
         elif init_type == "truth":
             print("Using truth for AST init")
             self.init_ast_k = self.true_ast_k
@@ -861,8 +865,16 @@ class GPVisAst(Component):
             )
             self.init_ast_k = jnp.broadcast_to(zeros_k, (self.n_bl, *zeros_k.shape))
         else:
-            raise ValueError(f"Provided init type: {init_type} is not valid. Choose from (data, prior, truth, sample, zeros).")
+            raise ValueError(f"Provided init type: {init_type} is not valid. Choose from (data, prior, truth, sample, zeros, linear-solve).")
 
+        self._finish_init()
+
+    def set_init_latent(self, ast_k):
+        """Start from the modes ``ast_k``, ``(n_bl, n_k_freq_ast, n_k_time_ast)``."""
+        self.init_ast_k = jnp.asarray(ast_k, dtype=self.mu_ast_k.dtype)
+        self._finish_init()
+
+    def _finish_init(self):
         self.init_ast_k_base = self.inv_transform(
             self.init_ast_k, self.sigma_ast_k, self.mu_ast_k
         )

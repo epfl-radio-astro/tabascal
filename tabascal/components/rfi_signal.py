@@ -483,6 +483,13 @@ _LATENT_POWER = 2.0
 #: rather than ``sqrt(2)``.
 _LATENT_POWER_BY_TYPE = {"complex": _LATENT_POWER, "real": 1.0}
 
+#: Starts seeded from a light curve, and how far from the prior mean, in prior
+#: standard deviations, a latent of theirs may begin before it is zeroed.
+_LIGHT_CURVE_INITS = ("est", "matched-filter")
+_INIT_CLIP_SIGMA = 5.0
+#: Share of a source's start power that zeroing must leave for it to be zeroed.
+_INIT_CLIP_KEEP = 0.5
+
 
 def _latent_base(params: Dict, signal_type: str) -> Array:
     """The latent base coefficients from the fitted parameters.
@@ -892,6 +899,69 @@ class BaseGPRFI(Component):
 
         return self._mf_rfi_k
 
+    def _finish_init(self, clip: bool = False):
+        self.init_rfi_k_base = self.inv_transform(self.init_rfi_k, self.sigma_rfi_k, self.mu_rfi_k)
+        if clip:
+            self._clip_init_base()
+
+        self.init_params = _latent_params(self.init_rfi_k, self.signal_type)
+        self.init_params_base = _latent_params(
+            self.init_rfi_k_base, self.signal_type, suffix="_base"
+        )
+
+    def _clip_init_base(self):
+        """Start at the prior mean each latent beyond ``_INIT_CLIP_SIGMA``.
+
+        A measured light curve carries noise in every mode, while the prior
+        leaves the fast ones almost no width. Their latents then start hundreds
+        of sigma out, where the prior term outweighs the likelihood and the
+        optimiser spends its steps pulling them back. A latent that far out is
+        one the prior does not allow, so it starts at zero, the prior mean,
+        rather than at the edge of the box: an edge full of such latents is
+        still a start the prior counts against, and one a second-order step
+        over-corrects. A mode the prior does allow stays where the light curve
+        put it. A source that would lose most of its power this way is clamped
+        to the box instead.
+        """
+        base = self.init_rfi_k_base
+        by_part = lambda f, x: f(x.real) + 1.0j * f(x.imag) if jnp.iscomplexobj(x) else f(x)
+        inside = lambda x: jnp.abs(x) <= _INIT_CLIP_SIGMA
+        # A non-finite latent is outside the box wherever it sits.
+        zeroed = by_part(lambda x: jnp.where(inside(x), x, 0.0), base)
+        clamped = by_part(
+            lambda x: jnp.clip(jnp.where(jnp.isfinite(x), x, 0.0), -_INIT_CLIP_SIGMA, _INIT_CLIP_SIGMA),
+            base,
+        )
+        signal = lambda b: self.forward_transform(b, self.sigma_rfi_k, self.mu_rfi_k)
+        power = lambda b: jnp.sum(jnp.abs(signal(b)) ** 2, axis=tuple(range(1, base.ndim)))
+        # Where the prior is too narrow for the source itself, zeroing would take
+        # the source with it, and a source at zero has no gradient to return by:
+        # the visibility is quadratic in the amplitude. Those keep the box edge.
+        lost = power(zeroed) < _INIT_CLIP_KEEP * power(clamped)
+        if bool(jnp.any(lost)):
+            print(
+                f"RFI start: source(s) {np.flatnonzero(np.asarray(lost)).tolist()} lie mostly beyond "
+                f"{_INIT_CLIP_SIGMA:g} prior sigma, so the prior (std_jy) is too narrow for them; "
+                "their latents start at the edge of that range instead of the prior mean"
+            )
+        start = jnp.where(lost.reshape((-1,) + (1,) * (base.ndim - 1)), clamped, zeroed)
+        moved = (start != base) | ~jnp.isfinite(base)
+        n_zeroed = int(jnp.sum(moved & ~lost.reshape((-1,) + (1,) * (base.ndim - 1))))
+        if n_zeroed:
+            print(
+                f"RFI start: {n_zeroed} of {base.size} latents "
+                f"({100 * n_zeroed / base.size:.1f}%) beyond {_INIT_CLIP_SIGMA:g} prior sigma "
+                "start at the prior mean"
+            )
+        if bool(jnp.any(moved)):
+            self.init_rfi_k_base = start
+            self.init_rfi_k = signal(start)
+
+    def set_init_from_light_curves(self, light_curves):
+        """Start from per-source light curves ``(n_rfi_real, n_freq, n_time)``."""
+        self.init_rfi_k = self._rfi_k_from_light_curves(light_curves)
+        self._finish_init(clip=True)
+
     def _mask_dummy_rfi(self, arr: Array) -> Array:
         """Zero the padded (dark dummy) rows of an (n_rfi, ...) array; no-op unpadded."""
         return arr.at[self.n_rfi_real:].set(0)
@@ -1221,6 +1291,10 @@ class ComplexRFIVarAntFine(BaseGPRFI):
         elif init_type == "matched-filter":
             print("Using matched-filter estimate for rfi_A init")
             self.init_rfi_k = self._matched_filter_estimate(tab_config)
+        elif init_type == "linear-solve":
+            # Solved by tabascal.linear_init once every component is set up.
+            print("Using a linear solve for rfi_A init")
+            self.init_rfi_k = self.mu_rfi_k
         elif init_type == "truth":
             print("Using truth for rfi_A init")
             self.init_rfi_k = self.true_rfi_k_A
@@ -1245,14 +1319,9 @@ class ComplexRFIVarAntFine(BaseGPRFI):
             )
             self.init_rfi_k = self.masked_forward_transform(base_sample, self.sigma_rfi_k, self.mu_rfi_k)
         else:
-            raise ValueError(f"Provided init type: {init_type} is not valid. Choose from (prior, est, matched-filter, truth, zeros, ones, sample).")
+            raise ValueError(f"Provided init type: {init_type} is not valid. Choose from (prior, est, matched-filter, linear-solve, truth, zeros, ones, sample).")
 
-        self.init_rfi_k_base = self.inv_transform(self.init_rfi_k, self.sigma_rfi_k, self.mu_rfi_k)
-
-        self.init_params = _latent_params(self.init_rfi_k, self.signal_type)
-        self.init_params_base = _latent_params(
-            self.init_rfi_k_base, self.signal_type, suffix="_base"
-        )
+        self._finish_init(clip=init_type in _LIGHT_CURVE_INITS)
 
     def _validate_dimensions(self):
         """Ensure all setup operations completed successfully"""
@@ -1544,6 +1613,10 @@ class ComplexRFIConstAntFine(BaseGPRFI):
         elif init_type == "matched-filter":
             print("Using matched-filter estimate for rfi_A init")
             self.init_rfi_k = self._matched_filter_estimate(tab_config)
+        elif init_type == "linear-solve":
+            # Solved by tabascal.linear_init once every component is set up.
+            print("Using a linear solve for rfi_A init")
+            self.init_rfi_k = self.mu_rfi_k
         elif init_type == "truth":
             print("Using truth for rfi_A init")
             self.init_rfi_k = self.true_rfi_k_A
@@ -1566,14 +1639,9 @@ class ComplexRFIConstAntFine(BaseGPRFI):
             )
             self.init_rfi_k = self.masked_forward_transform(base_sample, self.sigma_rfi_k, self.mu_rfi_k)
         else:
-            raise ValueError(f"Provided init type: {init_type} is not valid. Choose from (prior, est, matched-filter, truth, zeros, ones, sample).")
+            raise ValueError(f"Provided init type: {init_type} is not valid. Choose from (prior, est, matched-filter, linear-solve, truth, zeros, ones, sample).")
 
-        self.init_rfi_k_base = self.inv_transform(self.init_rfi_k, self.sigma_rfi_k, self.mu_rfi_k)
-
-        self.init_params = _latent_params(self.init_rfi_k, self.signal_type)
-        self.init_params_base = _latent_params(
-            self.init_rfi_k_base, self.signal_type, suffix="_base"
-        )
+        self._finish_init(clip=init_type in _LIGHT_CURVE_INITS)
 
     def _validate_dimensions(self):
         """Ensure all setup operations completed successfully"""

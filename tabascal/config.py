@@ -12,6 +12,7 @@ from tabascal.distributed import (
     replicated_sharding,
     sharding_enabled,
 )
+from tabascal.linear_init import apply_linear_init
 from tabascal.gain_table import gains_from_tables, normalise_gain_tables
 from tabascal.ms import read_ms
 from tabascal.noise import (
@@ -801,6 +802,7 @@ class Model:
 
         for comp in components:
             comp.setup(tab_config)
+        apply_linear_init(tab_config, components)
 
         init_params = [comp.init_params_base for comp in components]
         self.init_params = {k: v for d in init_params for k, v in d.items()}
