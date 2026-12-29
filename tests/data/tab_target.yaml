@@ -3,10 +3,11 @@ model:
   components:
     # RFI Phase from trajectory
     - trajectory.FixedOrbitFine:
-        norad_ids: [20452, 38833, 45854]
+        norad_ids: [48058, 48067, 49192]  # sim_target_8A.yaml's, ascending
     # RFI signal model
     - rfi_signal.ComplexRFIVarAntFine:
         init: truth
+        signal_type: real  # the pipeline cases override it where they test complex
         mean: zeros
         std_jy: max_vis   # the pipeline tests' reference values were measured with these
         gammas: [3, 3]
