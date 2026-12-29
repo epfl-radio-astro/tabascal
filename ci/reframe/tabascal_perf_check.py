@@ -247,16 +247,16 @@ class TabascalPerfCheck(_TabascalPerfCheckBase):
     _reference_by_variant: dict = {
         ("Analytic-196A", "single"): {
             "daint:gpu": {
-                "total_runtime": (179.06, -0.25, 0.15, "s"),
-                "optimizer_runtime": (158.47, -0.20, 0.15, "s"),
-                "memory_usage": (1.542, -0.15, 0.15, "GB"),
+                "total_runtime": (135.07, -0.25, 0.15, "s"),
+                "optimizer_runtime": (114.76, -0.20, 0.15, "s"),
+                "memory_usage": (1.599, -0.15, 0.15, "GB"),
             },
         },
         ("Analytic-196A", "double"): {
             "daint:gpu": {
-                "total_runtime": (337.44, -0.25, 0.15, "s"),
-                "optimizer_runtime": (315.52, -0.20, 0.15, "s"),
-                "memory_usage": (2.772, -0.15, 0.15, "GB"),
+                "total_runtime": (244.98, -0.25, 0.15, "s"),
+                "optimizer_runtime": (223.07, -0.20, 0.15, "s"),
+                "memory_usage": (2.865, -0.15, 0.15, "GB"),
             },
         },
         ("Riemann-196A", "single"): {
@@ -319,15 +319,15 @@ class TabascalMultiGpuPerfCheck(_TabascalPerfCheckBase):
     _reference_by_variant: dict = {
         ("Analytic-196A", "single"): {
             "daint:gpu": {
-                "total_runtime": (73.53, -0.25, 0.15, "s"),
-                "optimizer_runtime": (52.03, -0.20, 0.15, "s"),
-                "memory_usage": (1.168, -0.15, 0.15, "GB"),
+                "total_runtime": (68.13, -0.25, 0.15, "s"),
+                "optimizer_runtime": (46.74, -0.20, 0.15, "s"),
+                "memory_usage": (1.196, -0.15, 0.15, "GB"),
             },
         },
         ("Analytic-196A", "double"): {
             "daint:gpu": {
-                "total_runtime": (118.37, -0.25, 0.15, "s"),
-                "optimizer_runtime": (95.47, -0.20, 0.15, "s"),
+                "total_runtime": (106.34, -0.25, 0.15, "s"),
+                "optimizer_runtime": (83.36, -0.20, 0.15, "s"),
                 "memory_usage": (1.94, -0.15, 0.15, "GB"),
             },
         },
