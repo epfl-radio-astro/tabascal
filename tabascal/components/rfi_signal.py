@@ -892,6 +892,28 @@ class BaseGPRFI(Component):
 
         return self._mf_rfi_k
 
+    def _matched_filter_antenna_estimate(self, tab_config):
+        """Seed ``rfi_A = c_p sqrt(|S_hat|)`` with a measured factor per antenna.
+
+        The matched filter with :func:`tabascal.rfi_estimate.antenna_factors` in
+        its template, for data whose antenna gains are still in it. Memoised
+        apart from the plain estimate, which is a different seed.
+        """
+        if getattr(self, "_mf_antenna_rfi_k", None) is None:
+            from tabascal.rfi_estimate import light_curves_from_config
+
+            print("Estimating per-antenna RFI factors and light curves by matched filter")
+            result = light_curves_from_config(tab_config, antenna_factors=True)
+            A = jnp.abs(jnp.asarray(result["light_curves"]))
+            A = jnp.nan_to_num(A, nan=0.0, posinf=0.0, neginf=0.0)
+            c = jnp.asarray(result["antenna_factors"])
+            est_rfi_A = c[:, :, None, None] * jnp.sqrt(A)[:, None]
+            self._mf_antenna_rfi_k = self._zero_pad_rfi(
+                vmap(vmap(self.signal_to_latent))(est_rfi_A)
+            )
+
+        return self._mf_antenna_rfi_k
+
     def _mask_dummy_rfi(self, arr: Array) -> Array:
         """Zero the padded (dark dummy) rows of an (n_rfi, ...) array; no-op unpadded."""
         return arr.at[self.n_rfi_real:].set(0)
@@ -1221,6 +1243,15 @@ class ComplexRFIVarAntFine(BaseGPRFI):
         elif init_type == "matched-filter":
             print("Using matched-filter estimate for rfi_A init")
             self.init_rfi_k = self._matched_filter_estimate(tab_config)
+        elif init_type == "matched-filter-antenna":
+            if self.signal_type != "complex":
+                raise ValueError(
+                    "init: matched-filter-antenna seeds a complex factor per antenna, "
+                    f"which signal_type: {self.signal_type} cannot hold. Use "
+                    "signal_type: complex, or init: matched-filter."
+                )
+            print("Using per-antenna matched-filter estimate for rfi_A init")
+            self.init_rfi_k = self._matched_filter_antenna_estimate(tab_config)
         elif init_type == "truth":
             print("Using truth for rfi_A init")
             self.init_rfi_k = self.true_rfi_k_A
@@ -1245,7 +1276,7 @@ class ComplexRFIVarAntFine(BaseGPRFI):
             )
             self.init_rfi_k = self.masked_forward_transform(base_sample, self.sigma_rfi_k, self.mu_rfi_k)
         else:
-            raise ValueError(f"Provided init type: {init_type} is not valid. Choose from (prior, est, matched-filter, truth, zeros, ones, sample).")
+            raise ValueError(f"Provided init type: {init_type} is not valid. Choose from (prior, est, matched-filter, matched-filter-antenna, truth, zeros, ones, sample).")
 
         self.init_rfi_k_base = self.inv_transform(self.init_rfi_k, self.sigma_rfi_k, self.mu_rfi_k)
 
@@ -1544,12 +1575,18 @@ class ComplexRFIConstAntFine(BaseGPRFI):
         elif init_type == "matched-filter":
             print("Using matched-filter estimate for rfi_A init")
             self.init_rfi_k = self._matched_filter_estimate(tab_config)
+        elif init_type == "matched-filter-antenna":
+            raise ValueError(
+                "init: matched-filter-antenna seeds a factor per antenna, and this "
+                "component shares one RFI amplitude across antennas. Use init: "
+                "matched-filter, or a per-antenna component."
+            )
         elif init_type == "truth":
             print("Using truth for rfi_A init")
             self.init_rfi_k = self.true_rfi_k_A
         elif init_type in ["zeros", 0]:
             print("Using zeros for rfi_A init")
-            zeros = jnp.zeros((self.n_freq, self.n_time), dtype=self._latent_dtype)
+            zeros =jnp.zeros((self.n_freq, self.n_time), dtype=self._latent_dtype)
             self.init_rfi_k = self.signal_to_latent(zeros)[None,None,:,:] * jnp.ones((self.n_rfi, 1, 1, 1))
         elif init_type in ["ones", 1]:
             print("Using ones for rfi_A init")

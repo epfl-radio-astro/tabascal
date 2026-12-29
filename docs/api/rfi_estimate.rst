@@ -224,6 +224,14 @@ Where it is used
 * ``init: matched-filter`` / ``mean: matched-filter`` on ``rfi_signal.*`` seeds the RFI signal model from
   the visibilities a run has already loaded, through
   :func:`~tabascal.rfi_estimate.light_curves_from_config`.
+* ``init: matched-filter-antenna`` on the per-antenna ``rfi_signal`` components
+  first measures one complex factor per (satellite, antenna) with
+  :func:`~tabascal.rfi_estimate.antenna_factors`, puts it in the template, and
+  seeds ``c_p sqrt(|S_hat|)``: the start for an uncalibrated observation, where
+  the unit template decoheres. The factors are fitted on the data they then
+  filter, so the ``error`` of that result is the noise scale of a fixed template
+  rather than an uncertainty, and it carries no ``z``: pure noise would read as
+  a significant detection.
 * ``tabascal light-curve`` writes the same estimate to an ``.npz``.
 * ``tabascal light-curve --fit-offset`` measures each satellite's along-track
   offset first, extracts the curves at it, and records it in the output.

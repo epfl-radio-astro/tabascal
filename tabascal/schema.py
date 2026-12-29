@@ -793,11 +793,16 @@ class RFIGPConfig(FourierGPConfig):
             "Hartley coefficient per retained mode)."
         ),
     )
-    init: Literal["prior", "est", "matched-filter", "truth", "zeros", "ones", "sample"] = Field(
+    init: Literal[
+        "prior", "est", "matched-filter", "matched-filter-antenna", "truth", "zeros",
+        "ones", "sample",
+    ] = Field(
         default="sample",
         description=(
             "Where the RFI signal parameters start: 'prior', 'est' (light curves in "
-            "est), 'matched-filter', 'truth', 'zeros', 'ones', or 'sample'."
+            "est), 'matched-filter', 'matched-filter-antenna' (the matched filter "
+            "with a measured complex factor per antenna, for uncalibrated data), "
+            "'truth', 'zeros', 'ones', or 'sample'."
         ),
     )
     mean: Literal["zeros", "data", "est", "matched-filter"] = Field(
